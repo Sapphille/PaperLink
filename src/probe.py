@@ -1,0 +1,66 @@
+import asyncio,tempfile,shutil,sys,json,os
+from pathlib import Path
+from mcp import ClientSession,StdioServerParameters
+from mcp.client.stdio import stdio_client
+async def test():
+    with tempfile.TemporaryDirectory(dir=os.environ.get("PAPERLINK_CHECK_DIR",str(Path(__file__).resolve().parent))) as temp:
+        folder=Path(temp).resolve()
+        w=folder/'work';d=folder/'extra';sub=d/'sub'
+        w.mkdir();sub.mkdir(parents=True)
+        (d/'a.txt').write_text('hello')
+        (sub/'b.txt').write_text('sub')
+        (folder/'folder.cfg').write_text(str(w),encoding='utf8')
+        def allow(val): (folder/'readers.json').write_text(json.dumps([['测试目录',str(d),val]]))
+        allow(False)
+        if os.name!='nt':(w/'link.txt').symlink_to(d/'a.txt')
+        f=folder/'paper.py'
+        shutil.copyfile(Path(__file__).with_name('paper.py'),f)
+        for n in ('approval.py','pl3_actions.py','space.py'):shutil.copyfile(Path(__file__).with_name(n),folder/n)
+        params=StdioServerParameters(command=sys.executable,args=[str(f)],env={'PYTHONUTF8':'1'})
+        async with stdio_client(params) as (r,wr),ClientSession(r,wr) as s:
+            await s.initialize()
+            assert len((await s.list_tools()).tools)==10
+            async def call(tool,error=False,**kwargs):
+                out=await s.call_tool(tool,kwargs)
+                assert bool(out.isError)==error,(tool,str(out.content)[:240])
+                if not error and tool!='save_new_draft': return json.loads(out.content[0].text)
+            assert (await call('confirmation_status'))['version']=='5.0'
+            assert (await call('find_documents',keyword='a.txt'))['total']==1
+            assert (await call('list_launchers'))['apps']==[]
+            await call('open_item',True,kind='软件',target='never-registered')
+            await call('computer_report',True,section='无效请求')
+            await call('request_action',True,action='删除',target='../test.txt')
+            assert (await call('list_drafts'))['names']==['测试目录/a.txt']
+            for name in ['测试目录/sub/b.txt','../a.txt','link.txt','C:/x.txt','NUL.txt','测试目录/../folder.cfg','x.txt:y.txt']:
+                await call('read_draft',True,name=name)
+            await call('save_new_draft',True,name='测试目录/c.txt',text='x')
+            allow(True)
+            assert (await call('read_draft',name='测试目录/sub/b.txt'))['text']=='sub'
+            for ext in ['txt','docx','md','xlsx','pdf']:
+                n='a.'+ext; content='春天来了' if ext!='txt' else '春天来了'*3000
+                await call('save_new_draft',name=n,text=content)
+                await call('save_new_draft',True,name=n,text='x')
+                res=await call('read_draft',name=n)
+                text=res['text']
+                if res['next_offset']:text+=(await call('read_draft',name=n,offset=res['next_offset']))['text']
+                assert content in text,text[:60]
+            assert (await call('read_draft',name='测试目录/a.txt'))['text']=='hello'
+            (folder/'readers.json').write_text('[]')
+            await call('read_draft',True,name='测试目录/a.txt')
+            assert (await call('list_drafts'))['total']==5
+        import mcp.types as types,re
+        replies=['accept','decline','wrong','cancel']
+        async def confirm(ctx,params):
+            code=re.search(r'输入 (\d{6})',params.message).group(1)
+            mode=replies.pop(0)
+            if mode in ('decline','cancel'):return types.ElicitResult(action=mode)
+            return types.ElicitResult(action='accept',content={'confirmation':code if mode=='accept' else '000000'})
+        async with stdio_client(params) as (r,wr),ClientSession(r,wr,elicitation_callback=confirm) as s:
+            await s.initialize()
+            for expected in ['测试已确认','未获本次确认','未获本次确认','未获本次确认']:
+                result=await s.call_tool('request_action',{'action':'确认测试','target':''})
+                assert expected in result.content[0].text,result.content[0].text
+            assert not replies
+        print('MCP forms OK')
+    print('MCP OK')
+if __name__=='__main__':asyncio.run(test())
