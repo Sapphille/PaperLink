@@ -100,7 +100,7 @@ def login(enabled):
     shortcut.Arguments='"'+str(base/'panel.py')+'" --background'
     shortcut.WorkingDirectory=str(base)
     shortcut.Save()
-root=Tk(); root.title('PaperLink 5.0   ·   本地控制台')
+root=Tk(); root.title('PaperLink 5.1   ·   本地控制台')
 root.option_add('*Font',('Microsoft YaHei UI',10))
 def error(t,v,b): messagebox.showerror('未完成',str(v) if isinstance(v,ValueError) else f'{t.__name__}，请确认程序目录和权限后重试')
 root.report_callback_exception=error

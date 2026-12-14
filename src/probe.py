@@ -19,12 +19,12 @@ async def test():
         params=StdioServerParameters(command=sys.executable,args=[str(f)],env={'PYTHONUTF8':'1'})
         async with stdio_client(params) as (r,wr),ClientSession(r,wr) as s:
             await s.initialize()
-            assert len((await s.list_tools()).tools)==10
+            assert len((await s.list_tools()).tools)==12
             async def call(tool,error=False,**kwargs):
                 out=await s.call_tool(tool,kwargs)
                 assert bool(out.isError)==error,(tool,str(out.content)[:240])
                 if not error and tool!='save_new_draft': return json.loads(out.content[0].text)
-            assert (await call('confirmation_status'))['version']=='5.0'
+            assert (await call('confirmation_status'))['version']=='5.1'
             assert (await call('find_documents',keyword='a.txt'))['total']==1
             assert (await call('list_launchers'))['apps']==[]
             await call('open_item',True,kind='软件',target='never-registered')
@@ -48,6 +48,11 @@ async def test():
             (folder/'readers.json').write_text('[]')
             await call('read_draft',True,name='测试目录/a.txt')
             assert (await call('list_drafts'))['total']==5
+            key=(await call('read_draft',name='a.md'))['sha256']
+            preview=await call('edit_document',name='a.md',sha256=key,edits=[dict(old='春天来了',new='下雨了')])
+            assert preview['count']==1 and (w/'a.md').read_text(encoding='utf8')=='春天来了'
+            whole=await call('replace_document',target='a.md',target_sha256=key,new_text='完整新稿')
+            assert whole['new_chars']==4 and (w/'a.md').read_text(encoding='utf8')=='春天来了'
         import mcp.types as types,re
         replies=['accept','decline','wrong','cancel']
         async def confirm(ctx,params):

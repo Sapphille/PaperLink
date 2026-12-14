@@ -139,4 +139,152 @@ class Checks(unittest.TestCase):
         import approval as a
         with patch.object(a,'registrations',return_value={'Word':{'path':str(self.d/'bad.exe'),'sha':'x'}}):
             self.assertRaises(ValueError,a.prepare_open,'软件','Word')
+    def test_txt(self):
+        import approval as a
+        data=b'\xef\xbb\xbfhello\r\nworld\r\n'
+        self.assertEqual(a.prepare_change(data,'.md',[('hello\nworld','new\ntext')]),b'\xef\xbb\xbfnew\r\ntext\r\n')
+        for items in [[('xx','y')],[('l','Y')],[('hel','a'),('ell','z')],[('','y')]]:
+            self.assertRaises(ValueError,a.prepare_change,data,'.txt',items)
+    def test_docx(self):
+        from docx import Document
+        import approval as a,io,zipfile
+        d=Document();p=d.add_paragraph()
+        p.add_run('春天').bold=True;p.add_run('来了，我们出发。').italic=True
+        d.add_table(rows=1,cols=1).cell(0,0).text='行程'
+        d.sections[0].header.paragraphs[0].text='页眉'
+        b=io.BytesIO();d.save(b)
+        new=a.prepare_change(b.getvalue(),'.docx',[('春天来了','春天到了'),('出发','动身'),('行程','安排')])
+        out=Document(io.BytesIO(new))
+        self.assertEqual(out.paragraphs[0].text,'春天到了，我们动身。')
+        self.assertTrue(out.paragraphs[0].runs[0].bold and out.paragraphs[0].runs[1].italic)
+        self.assertEqual(out.tables[0].cell(0,0).text,'安排')
+        with zipfile.ZipFile(b) as x,zipfile.ZipFile(io.BytesIO(new)) as y:
+            for k in x.namelist():
+                if k!='word/document.xml':self.assertEqual(x.read(k),y.read(k))
+        self.assertRaises(ValueError,a.prepare_change,new,'.docx',[('页眉','test')])
+    def test_complex(self):
+        import approval as a,io
+        from docx import Document
+        d=Document();d.add_paragraph('test\tcell')
+        buf=io.BytesIO();d.save(buf)
+        self.assertRaises(ValueError,a.prepare_change,buf.getvalue(),'.docx',[('test','aa')])
+    def test_preview(self):
+        import approval as a,asyncio
+        sha=paper.read_draft(self.key)['sha256']
+        r=asyncio.run(a.edit(self.key,sha,[('original','updated')],'预览',''))
+        self.assertEqual(r['count'],1)
+        self.assertEqual(self.dfile.read_bytes(),b'original')
+        self.assertFalse((paper.home/'.edit-backups').exists())
+        self.assertRaises(ValueError,asyncio.run,a.edit(self.key,'wrong',[('original','updated')],'写回',''))
+        (self.x/'b.txt').write_bytes(b'original')
+        self.assertRaises(ValueError,a.snapshot,'资料/b.txt')
+    def test_denied_edit(self):
+        import approval as a,asyncio
+        from unittest.mock import AsyncMock
+        with patch.object(a,'popup',AsyncMock(return_value=False)),patch.object(a,'backup') as b:
+            asyncio.run(a.edit(self.key,a.digest(b'original'),[('original','x')],'写回',''))
+            b.assert_not_called()
+            self.assertEqual(self.dfile.read_bytes(),b'original')
+    def test_edit_change(self):
+        import approval as a
+        p,s,r=a.snapshot(self.key)
+        p.write_bytes(b'other')
+        self.assertRaises(ValueError,a.commit_edit,self.key,p,s,r,b'new',Mock())
+        self.assertEqual(p.read_bytes(),b'other')
+    def test_edit_roundtrip(self):
+        import approval as a,asyncio,contextlib
+        from unittest.mock import AsyncMock
+        with contextlib.ExitStack() as stack:
+            if os.name!='nt':
+                fake=Mock()
+                fake.CryptProtectData.side_effect=lambda b,*args:b
+                fake.CryptUnprotectData.side_effect=lambda b,*args:('',b)
+                stack.enter_context(patch.dict(sys.modules,{'win32crypt':fake}))
+                stack.enter_context(patch.object(a,'replace_file',os.replace))
+            stack.enter_context(patch.object(a,'popup',AsyncMock(return_value=True)))
+            r=asyncio.run(a.edit(self.key,a.digest(b'original'),[('original','updated')],'写回',''))
+            self.assertEqual(self.dfile.read_bytes(),b'updated')
+            self.assertRaises(ValueError,a.recover,r['backup_id'],self.dfile,b'wrong')
+            asyncio.run(a.edit(self.key,r['sha256'],[],'还原',r['backup_id']))
+            self.assertEqual(self.dfile.read_bytes(),b'original')
+    def test_docx_multi(self):
+        import approval as a,io
+        from docx import Document
+        d=Document();p=d.add_paragraph();p.add_run('123');p.add_run('456');p.add_run('789')
+        b=io.BytesIO();d.save(b)
+        for old,new in [('234567','x'),('123','1234'),('456',''),('789','78'),('3456','3AB56')]:
+            raw=a.word_change(b.getvalue(),[(old,new)])
+            self.assertEqual(Document(io.BytesIO(raw)).paragraphs[0].text,'123456789'.replace(old,new))
+    def test_backup_failure(self):
+        import approval as a
+        p,s,r=a.snapshot(self.key)
+        with patch.object(a,'backup',side_effect=OSError('full')),patch.object(a,'replace_file') as replace:
+            self.assertRaises(OSError,a.commit_edit,self.key,p,s,r,b'new',Mock())
+            replace.assert_not_called()
+            self.assertEqual(p.read_bytes(),r)
+    def test_locked(self):
+        import approval as a
+        p,s,r=a.snapshot(self.key)
+        with patch.object(a,'backup',return_value='test'),patch.object(a,'replace_file',side_effect=PermissionError()):
+            self.assertRaises(PermissionError,a.commit_edit,self.key,p,s,r,b'new',Mock())
+            self.assertEqual(p.read_bytes(),r)
+            self.assertEqual(list(p.parent.glob('.paperlink-*.tmp')),[])
+    def test_word_owner(self):
+        import approval as a
+        (self.d/'abc.docx').write_bytes(b'test')
+        (self.d/'~$c.docx').touch()
+        self.assertRaises(ValueError,a.snapshot,'桌面/abc.docx')
+    def test_whole_word(self):
+        import approval as a,asyncio,contextlib
+        from unittest.mock import AsyncMock
+        from docx import Document
+        p=self.d/'原稿.docx';q=self.w/'定稿.docx'
+        p.write_bytes(paper.plain_word('旧稿'))
+        d=Document();d.add_heading('新稿',0);d.add_table(rows=1,cols=1).cell(0,0).text='已修改';d.sections[0].header.paragraphs[0].text='页眉';d.save(q)
+        old=p.read_bytes();new=q.read_bytes()
+        with contextlib.ExitStack() as stack:
+            if os.name!='nt':
+                fake=Mock();fake.CryptProtectData.side_effect=lambda b,*args:b
+                fake.CryptUnprotectData.side_effect=lambda b,*args:('',b)
+                stack.enter_context(patch.dict(sys.modules,{'win32crypt':fake}))
+                stack.enter_context(patch.object(a,'replace_file',os.replace))
+            stack.enter_context(patch.object(a,'popup',AsyncMock(return_value=True)))
+            r=asyncio.run(paper.replace_document('桌面/原稿.docx',a.digest(old),'整稿覆盖',q.name,a.digest(new)))
+            self.assertEqual(p.read_bytes(),new)
+            self.assertEqual(q.read_bytes(),new)
+            self.assertEqual(list(self.d.glob('*.docx')),[p])
+            asyncio.run(paper.edit_document('桌面/原稿.docx',r['sha256'],[],'还原',r['backup_id']))
+            self.assertEqual(p.read_bytes(),old)
+    def test_whole_text(self):
+        import approval as a,asyncio
+        from unittest.mock import AsyncMock
+        p=self.d/'论文.docx'
+        p.write_bytes(paper.plain_word('原来的论文'))
+        sha=a.digest(p.read_bytes())
+        args=('桌面/论文.docx',sha)
+        for bad in ['','  ']:
+            self.assertRaises(ValueError,asyncio.run,paper.replace_document(*args,new_text=bad))
+        preview=asyncio.run(paper.replace_document(*args,new_text='完整的新稿'))
+        self.assertEqual(preview['new_chars'],5)
+        self.assertEqual(a.digest(p.read_bytes()),sha)
+        with patch.object(a,'popup',AsyncMock(return_value=True)),patch.object(a,'backup',return_value='demo'),patch.object(a,'replace_file',os.replace):
+            asyncio.run(paper.replace_document(*args,'整稿覆盖',new_text='完整的新稿'))
+        self.assertEqual(paper.read_draft(args[0])['text'],'完整的新稿')
+    def test_whole_source_changed(self):
+        import approval as a,asyncio
+        p=self.w/'new.txt';p.write_bytes(b'new')
+        async def swap(msg):
+            p.write_bytes(b'other')
+            return True
+        with patch.object(a,'popup',swap),patch.object(a,'backup') as backup:
+            self.assertRaises(ValueError,asyncio.run,paper.replace_document(self.key,a.digest(b'original'),'整稿覆盖',p.name,a.digest(b'new')))
+            backup.assert_not_called()
+            self.assertEqual(self.dfile.read_bytes(),b'original')
+    def test_whole_decline(self):
+        import approval as a,asyncio
+        from unittest.mock import AsyncMock
+        with patch.object(a,'popup',AsyncMock(return_value=False)),patch.object(a,'backup') as backup:
+            asyncio.run(paper.replace_document(self.key,a.digest(b'original'),'整稿覆盖',new_text='new'))
+            backup.assert_not_called()
+            self.assertEqual(self.dfile.read_bytes(),b'original')
 if __name__=='__main__':unittest.main()

@@ -53,11 +53,18 @@ import tkinter as tk,sys
 from tkinter import ttk
 msg=sys.stdin.buffer.read().decode('utf8')
 w=tk.Tk()
-w.title('PaperLink 5.0  ·  单次确认')
+w.title('PaperLink 5.1  ·  单次确认')
 w.attributes('-topmost',True)
 frame=ttk.Frame(w,padding=20);frame.pack(fill='both',expand=True)
 ttk.Label(frame,text='请核对这一项操作',font=('Microsoft YaHei',14,'bold')).pack(anchor='w')
-ttk.Label(frame,text=msg,wraplength=min(560,w.winfo_screenwidth()-100),justify='left').pack(anchor='w',pady=14)
+if msg.startswith(('PaperLink · 写回原文件','PaperLink · 还原原文件','PaperLink · 整稿覆盖原文件')):
+    area=ttk.Frame(frame);area.pack(fill='both',expand=True,pady=8)
+    text=tk.Text(area,width=max(34,min(76,(w.winfo_screenwidth()-130)//12)),height=max(6,min(18,(w.winfo_screenheight()-280)//27)),wrap='char',font=('Microsoft YaHei UI',10))
+    scroll=ttk.Scrollbar(area,command=text.yview);scroll.pack(side='right',fill='y')
+    text.configure(yscrollcommand=scroll.set);text.pack(side='left',fill='both',expand=True)
+    text.insert('1.0',msg);text.configure(state='disabled')
+else:
+    ttk.Label(frame,text=msg,wraplength=min(560,w.winfo_screenwidth()-100),justify='left').pack(anchor='w',pady=14)
 timer=ttk.Label(frame);timer.pack(anchor='w')
 row=ttk.Frame(frame);row.pack(fill='x',pady=10)
 cancel=ttk.Button(row,text='拒绝',command=w.destroy);cancel.pack(side='right');cancel.focus_set()
@@ -224,3 +231,254 @@ def shortcuts(page):
     ttk.Button(line,text='取消选中授权',command=remove).pack(side='left',padx=8)
     ttk.Label(page,text='先勾选需要加入的组合，再添加软件。夏彦选择 pet.exe。软件升级后如校验变化，请重新登记。',wraplength=490).pack(anchor='w',pady=10)
     show()
+
+# Document changes are computed in memory, then reviewed on the Windows desktop.
+import hashlib,io,re,tempfile,zipfile
+from bisect import bisect_right
+from lxml import etree as ET
+from docx.oxml.ns import qn
+require=ops.require
+def digest(b):return hashlib.sha256(b).hexdigest()
+def snapshot(name):
+    p=ops.source(name)
+    require(p.suffix.lower() in ('.txt','.md','.docx'),'仅支持 docx、UTF-8 txt 和 md')
+    require(p.stat().st_size<=32*2**20,'超过 32 MiB')
+    require(not getattr(p.lstat(),'st_file_attributes',0)&0x4001,'只读或加密文件')
+    if p.suffix.lower()=='.docx':
+        require(not any((p.parent/('~$'+p.name[i:])).exists() for i in [0,1,2]),'先保存并关闭 Word 或 WPS 中的文档')
+    mark=ops.fingerprint(p)
+    data=p.read_bytes()
+    require(digest(data)==mark[-1],'读取期间文件变化')
+    return p,mark,data
+
+def locations(text,changes):
+    spans=[]
+    for i,(old,new) in enumerate(changes,1):
+        pos=text.find(old)
+        require(pos!=-1,f'第 {i} 处原文不存在或跨越不支持的结构')
+        require(text.find(old,pos+1)<0,f'第 {i} 处不唯一，请补充原句上下文')
+        spans.append((pos,pos+len(old),new))
+    spans.sort()
+    require(all(x[1]<=y[0] for x,y in zip(spans,spans[1:])),'多处修改重叠，请合并后再预览')
+    return spans
+
+def word_change(raw,changes):
+    from docx import Document
+    require(all(not any(c in a+b for c in '\t\r\n') for a,b in changes),'Word 每项只改同一段内的普通文字')
+    buf=io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        names=z.namelist()
+        require(len(names)==len(set(names)) and len(names)<=5000 and sum(f.file_size for f in z.infolist())<=96*2**20,'Word 包过大或有重复部件')
+        require(not any(n.lower().startswith('_xmlsignatures/') or n.lower().endswith('vbaproject.bin') for n in names),'不改签名或带宏文档')
+        def xml(n):
+            x=ET.fromstring(z.read(n),ET.XMLParser(resolve_entities=False,no_network=True,load_dtd=False))
+            require(not x.getroottree().docinfo.doctype,'不支持 DTD')
+            return x
+        doc=xml('word/document.xml')
+        if 'word/settings.xml' in names:
+            settings=xml('word/settings.xml')
+            require(all(settings.find('.//'+qn('w:'+k)) is None for k in ['documentProtection','writeProtection','trackRevisions']),'请先处理文档保护或修订设置')
+        require(not any(next(doc.iter(qn('w:'+k)),None) is not None for k in ('ins','del','moveFrom','moveTo')),'请先核对并处理修订')
+        texts=[];parts=[];starts=[];offset=0
+        for para in doc.iter(qn('w:p')):
+            nodes=[];plain=True
+            if any(a.tag not in [qn('w:'+n) for n in ('document','body','tbl','tr','tc')] for a in para.iterancestors()):plain=False
+            for r in para:
+                if r.tag==qn('w:pPr'):continue
+                if r.tag!=qn('w:r'):
+                    if r.tag not in (qn('w:proofErr'),qn('w:bookmarkStart'),qn('w:bookmarkEnd')):plain=False
+                    continue
+                for child in r:
+                    if child.tag==qn('w:t') and child.text:nodes.append(child)
+                    elif child.tag not in (qn('w:rPr'),qn('w:t'),qn('w:lastRenderedPageBreak')):plain=False
+            line=''.join(n.text or '' for n in para.iter(qn('w:t')))
+            starts.append(offset);offset+=len(line)+1
+            texts.append(line);parts.append(nodes if plain else None)
+        full='\n'.join(texts)
+        require(len(full)<=5000000,'文档正文过长')
+        for a,b,new in reversed(locations(full,changes)):
+            i=bisect_right(starts,a)-1
+            nodes=parts[i]
+            require(nodes,'目标段含域、超链接、图片、换行或特殊标记，已停止')
+            lo=a-starts[i];hi=b-starts[i]
+            original=texts[i][lo:hi]
+            while original and new and original[0]==new[0]:
+                lo+=1;original=original[1:];new=new[1:]
+            while original and new and original[-1]==new[-1]:
+                hi-=1;original=original[:-1];new=new[:-1]
+            cursor=0;done=False
+            for node in nodes:
+                value=node.text or '';end=cursor+len(value)
+                if (lo==hi and cursor<=lo<=end and not done) or (lo<hi and cursor<hi and end>lo):
+                    node.text=value[:max(0,lo-cursor)]+('' if done else new)+value[max(0,hi-cursor):]
+                    node.set(qn('xml:space'),'preserve')
+                    done=True
+                cursor=end
+            require(done,'目标定位失败')
+            texts[i]=texts[i][:lo]+new+texts[i][hi:]
+            require(''.join(n.text or '' for n in nodes)==texts[i],'段落核对未通过')
+        out=ET.tostring(doc,xml_declaration=True,encoding='UTF-8',standalone=True)
+        with zipfile.ZipFile(buf,'w') as dest:
+            for member in z.infolist():
+                body=out if member.filename=='word/document.xml' else z.read(member)
+                dest.writestr(member,body)
+    buf.seek(0);Document(buf)
+    return buf.getvalue()
+
+def prepare_change(raw,suffix,changes):
+    require(1<=len(changes)<=80 and sum(len(a)+len(b) for a,b in changes)<=40000,'每次 1 至 80 处，修改前后合计最多 4 万字符')
+    for a,b in changes:
+        require(a.strip() and a!=b and not re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\u202a-\u202e\u2066-\u2069]',a+b),'原文不能为空、相同或含特殊控制字符')
+    if suffix=='.docx':return word_change(raw,changes)
+    text=raw.decode('utf-8-sig')
+    newline='\r\n' if '\r\n' in text else '\r' if '\r' in text else '\n'
+    def norm(s):return s.replace('\r\n','\n').replace('\r','\n')
+    require(text==norm(text).replace('\n',newline),'文件含混合换行符，停止写回')
+    edits=[(norm(a).replace('\n',newline),norm(b).replace('\n',newline)) for a,b in changes]
+    for a,b,new in reversed(locations(text,edits)):text=text[:a]+new+text[b:]
+    return text.encode('utf-8-sig' if raw.startswith(b'\xef\xbb\xbf') else 'utf8')
+
+def store_dir():
+    folder=paper.home/'.edit-backups'
+    folder.mkdir(exist_ok=True)
+    paper.ordinary(folder,True)
+    return folder
+def backup(p,raw,new):
+    import win32crypt
+    ticket=secrets.token_hex(12)
+    info=json.dumps([str(p),digest(raw),digest(new)],ensure_ascii=False).encode()
+    packed=win32crypt.CryptProtectData(info+b'\n'+raw,'PaperLink edit',None,None,None,1)
+    dest=store_dir()/(ticket+'.bak')
+    with dest.open('xb') as fp:
+        fp.write(packed);fp.flush();os.fsync(fp.fileno())
+    require(recover(ticket,p,new)==raw,'备份校验失败')
+    return ticket
+def recover(ticket,p,current):
+    import win32crypt
+    require(re.fullmatch('[a-f0-9]{24}',ticket),'备份编号不合法')
+    dest=store_dir()/(ticket+'.bak')
+    paper.ordinary(dest)
+    require(dest.stat().st_size<35*2**20,'备份过大')
+    meta,raw=win32crypt.CryptUnprotectData(dest.read_bytes(),None,None,None,1)[1].split(b'\n',1)
+    require(json.loads(meta)==[str(p),digest(raw),digest(current)],'路径或内容已变化，不能直接撤回')
+    return raw
+def replace_file(tmp,p):
+    import ctypes
+    from ctypes import wintypes as w
+    call=ctypes.WinDLL('kernel32',use_last_error=True).ReplaceFileW
+    call.argtypes=[w.LPCWSTR,w.LPCWSTR,w.LPCWSTR,w.DWORD,w.LPVOID,w.LPVOID]
+    call.restype=w.BOOL
+    if not call(str(p),str(tmp),None,0,None,None):raise ctypes.WinError(ctypes.get_last_error())
+def commit_edit(name,p,stamp,raw,result,log):
+    require(snapshot(name)[:2]==(p,stamp),'源文件或权限已变化，未写回')
+    ticket=backup(p,raw,result)
+    log('已备份 '+ticket)
+    tmp=None
+    try:
+        with tempfile.NamedTemporaryFile(prefix='.paperlink-',suffix='.tmp',dir=p.parent,delete=False) as fp:
+            tmp=Path(fp.name)
+            fp.write(result);fp.flush();os.fsync(fp.fileno())
+        require(tmp.read_bytes()==result and snapshot(name)[:2]==(p,stamp),'文件已变化或临时文件校验失败')
+        replace_file(tmp,p)
+        require(snapshot(name)[2]==result,'写回后核验失败，请检查文件和备份')
+    finally:
+        if tmp is not None:tmp.unlink(missing_ok=True)
+    return ticket
+
+async def edit(name,sha256,changes,mode,backup_id):
+    global busy
+    require(not busy,'还有一项操作正在等待确认')
+    p,stamp,raw=snapshot(name)
+    require(sha256==digest(raw),'文件内容已变化，请重新读取')
+    if mode=='还原':
+        require(not changes,'还原时请勿附加修改')
+        result=recover(backup_id,p,raw)
+        body='恢复本机备份 '+backup_id+'。还原前将备份当前文件。'
+    else:
+        require(mode in ('预览','写回') and not backup_id,'操作参数不符')
+        result=prepare_change(raw,p.suffix.lower(),changes)
+        body='\n\n'.join(f'{i}  原文\n{a}\n改为\n{b if b else "【删除这段文字】"}' for i,(a,b) in enumerate(changes,1))
+    require(0<len(result)<=32*2**20 and raw!=result,'结果为空、过大或无变化，未写回')
+    if mode=='预览':
+        return dict(status='预览通过，尚未写入',count=len(changes),sha256=sha256,name=name,details=body[:2400],truncated=len(body)>2400)
+    return await reviewed(name,p,stamp,raw,result,mode,body)
+
+async def reviewed(name,p,stamp,raw,result,mode,body,verify_source=None):
+    global busy
+    require(not busy,'请先处理已有的确认')
+    busy=True
+    try:
+        log,_=start(mode+'文档',name,'电脑弹窗')
+        note='跨格式局部替换时新文字沿用起始位置的格式。' if mode=='写回' else ''
+        message=f'PaperLink · {mode}原文件（先加密备份）\n{p}\n请确认 Word 或 WPS 已关闭此文档。\n{note}\n\n'+body
+        deadline=time.monotonic()+90
+        try:ok=await asyncio.wait_for(popup(message),90)
+        except Exception:
+            log('无法确认或超时，未写回');raise
+        if not ok or time.monotonic()>=deadline:
+            log('未确认或超时，未写回')
+            return dict(status='未执行，不要自动重试')
+        log('已确认，开始核验')
+        try:
+            if verify_source:verify_source()
+            ticket=commit_edit(name,p,stamp,raw,result,log)
+        except Exception:
+            log('未完成，请核对文件和已有备份');raise
+        state='已'+mode+'并核验'
+        try:log(state+'，可撤回编号 '+ticket)
+        except OSError:state+='，结果日志写入失败'
+        return dict(status=state,name=name,backup_id=ticket,sha256=digest(result))
+    finally:busy=False
+
+def manuscript(raw,suffix):
+    if suffix!='.docx':
+        text=raw.decode('utf-8-sig')
+        require('\0' not in text,'文本编码不适用')
+        return text
+    from docx import Document
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        names=z.namelist()
+        require(len(names)<=5000 and len(set(names))==len(names) and sum(f.file_size for f in z.infolist())<=96*2**20,'包过大或有重复部件')
+        require(not any(n.lower().startswith('_xmlsignatures/') or n.lower().endswith('vbaproject.bin') for n in names),'跳过带宏或签名的文件')
+        if 'word/settings.xml' in names:
+            root=ET.fromstring(z.read('word/settings.xml'),ET.XMLParser(resolve_entities=False,no_network=True,load_dtd=False))
+            require(all(root.find('.//'+qn('w:'+k)) is None for k in ['documentProtection','writeProtection']),'文档存在保护标记，无法整稿覆盖')
+        require(z.testzip() is None,'文档部件损坏')
+    doc=Document(io.BytesIO(raw))
+    return '\n'.join(n.text or '' for n in doc.element.body.iter(qn('w:t')))
+
+async def replace_document(target,target_sha256,mode,source,source_sha256,new_text):
+    require(mode in ('整稿覆盖','预览'),'未知操作')
+    p,stamp,raw=snapshot(target)
+    require(digest(raw)==target_sha256,'旧稿已经变化，请重新读取')
+    suffix=p.suffix.lower()
+    old=manuscript(raw,suffix)
+    verify=None
+    if source:
+        require(not new_text and source_sha256,'请只指定一份新稿并提供其摘要')
+        src,mark,result=snapshot(source)
+        require(src!=p and src.suffix.lower()==suffix,'请选择另一份同格式的新稿')
+        require(digest(result)==source_sha256,'新稿已变化，请重新读取')
+        def verify():
+            require(snapshot(source)[:2]==(src,mark),'确认时新稿变化，停止覆盖')
+        note=f'整份采用新稿（保留新稿原件）\n{src}\n旧稿中未带入新稿的内容和格式只保存在备份中。'
+    else:
+        require(not source_sha256 and new_text.strip() and len(new_text)<=300000,'请提供完整新稿，最多 30 万字符')
+        text=new_text.replace('\r\n','\n').replace('\r','\n')
+        if suffix=='.docx':
+            result=paper.plain_word(text)
+            note='用聊天全文重建 Word，宋体小四、1.5 倍行距。原排版、脚注、插图、批注、表格等不会继承。'
+        else:
+            newline='\r\n' if '\r\n' in old else '\r' if '\r' in old else '\n'
+            result=text.replace('\n',newline).encode('utf-8-sig' if raw.startswith(b'\xef\xbb\xbf') else 'utf8')
+            note='用聊天中给出的完整文本替换全部原文。'
+    require(result!=raw and 0<len(result)<=32*2**20,'新旧稿相同或新稿大小超限')
+    text=manuscript(result,suffix)
+    require(text.strip(),'新稿未检测到正文文字')
+    def count(s):return len(''.join(s.split()))
+    stats=dict(old_chars=count(old),new_chars=count(text))
+    body=note+f"\n正文非空白字符估计 {count(old)} → {count(text)}"
+    if count(text)*2<count(old):body+='\n注意！新稿长度不到旧稿一半，请核对是否误传片段。'
+    body+='\n\n新稿预览\n'+(text if len(text)<=1200 else text[:700]+'\n……中间省略……\n'+text[-450:])
+    if mode=='预览':return dict(status='仅预览，未覆盖',target=target,preview=body,**stats)
+    return await reviewed(target,p,stamp,raw,result,mode,body,verify)

@@ -18,3 +18,5 @@ local-apps.json
 Backup-*/
 *.exe
 *.lnk
+
+.edit-backups/
