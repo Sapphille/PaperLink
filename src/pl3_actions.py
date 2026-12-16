@@ -178,3 +178,164 @@ def build(parent,workspace):
     button(r,'卸载…',lambda:run(lambda:execute('卸载应用')))
     button(r,'导出包名',lambda:run(export_list))
     button(line(),'普通软件  ·  打开系统安装列表',lambda:os.startfile('ms-settings:appsfeatures'))
+
+
+# Fixed scene builder. All chat data goes into a JSON file, never into code.
+SCENE=r'''
+import bpy,sys,json,math
+from mathutils import Vector
+src,dst=sys.argv[sys.argv.index('--')+1:]
+with open(src,encoding='utf8') as fp:parts=json.load(fp)
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene=bpy.context.scene
+scene.unit_settings.system='METRIC'
+scene.world=bpy.data.worlds.new('Studio')
+scene.world.color=(.27,.30,.36)
+points=[]
+materials={}
+for spec in parts:
+    kind=spec['kind']
+    if kind=='box':bpy.ops.mesh.primitive_cube_add()
+    elif kind=='sphere':bpy.ops.mesh.primitive_uv_sphere_add(segments=48,ring_count=24)
+    elif kind=='cylinder':bpy.ops.mesh.primitive_cylinder_add(vertices=48)
+    elif kind=='cone':bpy.ops.mesh.primitive_cone_add(vertices=48)
+    elif kind=='torus':bpy.ops.mesh.primitive_torus_add(major_radius=1,minor_radius=.16,major_segments=64,minor_segments=16)
+    elif kind=='mesh':
+        mesh=bpy.data.meshes.new(spec['label'])
+        mesh.from_pydata(spec['vertices'],[],spec['faces'])
+        if mesh.validate():raise ValueError('Invalid mesh')
+        mesh.update()
+        obj=bpy.data.objects.new(spec['label'],mesh)
+        scene.collection.objects.link(obj)
+        bpy.ops.object.select_all(action='DESELECT')
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active=obj
+    else:raise ValueError(kind)
+    obj=bpy.context.object
+    obj.name=spec['label']
+    obj.location=spec['center']
+    if kind!='mesh':
+        obj.dimensions=spec['size']
+        bpy.ops.object.transform_apply(location=False,rotation=False,scale=True)
+    obj.rotation_euler=[math.radians(a) for a in spec['rotation']]
+    if kind in ('sphere','torus'):
+        for poly in obj.data.polygons:poly.use_smooth=True
+    if spec['bevel']:
+        mod=obj.modifiers.new('Soft edges','BEVEL')
+        mod.width=spec['bevel'];mod.segments=3;mod.use_clamp_overlap=True
+    hexcode=spec['color']
+    if hexcode not in materials:
+        mat=bpy.data.materials.new(hexcode)
+        mat.diffuse_color=[(int(hexcode[i:i+2],16)/255)**2.2 for i in (1,3,5)]+[1]
+        mat.roughness=.47
+        materials[hexcode]=mat
+    obj.data.materials.append(materials[hexcode])
+    bpy.context.view_layer.update()
+    points.extend(obj.matrix_world@Vector(p) for p in obj.bound_box)
+lo=Vector([min(p[i] for p in points) for i in range(3)])
+hi=Vector([max(p[i] for p in points) for i in range(3)])
+center=(lo+hi)*.5
+span=max(.1,(hi-lo).length)
+def aim(o):o.rotation_euler=(center-o.location).to_track_quat('-Z','Y').to_euler()
+bpy.ops.object.camera_add(location=center+Vector((1.6,-2.1,1.35))*span)
+cam=bpy.context.object;aim(cam)
+cam.data.type='ORTHO';cam.data.ortho_scale=span*1.12
+cam.data.clip_start=span*.001;cam.data.clip_end=span*10
+scene.camera=cam
+scene.render.resolution_x=scene.render.resolution_y=1024
+for direction,energy in [((-1,-1,2),145),((1,.8,1.4),85)]:
+    bpy.ops.object.light_add(type='AREA',location=center+Vector(direction)*span)
+    light=bpy.context.object;aim(light)
+    light.data.energy=energy*span*span;light.data.size=span*1.25
+for screen in bpy.data.screens:
+    for area in screen.areas:
+        if area.type=='VIEW_3D':
+            sp=area.spaces.active
+            sp.shading.color_type='MATERIAL'
+            sp.region_3d.view_location=center
+            sp.region_3d.view_distance=span*1.3
+            sp.clip_end=max(1000,span*10)
+            sp.overlay.show_extras=False
+bpy.ops.object.select_all(action='DESELECT')
+if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(filepath=dst,compress=False):
+    raise RuntimeError('Save failed')
+'''
+
+def scene_spec(items):
+    import math
+    require(1<=len(items)<=160,'需要 1 至 160 个物体')
+    parts=[];budget=0
+    for item in items:
+        p=item.model_dump()
+        visible(p['label'])
+        require(len(p['label'].encode())<=60 and re.fullmatch('#[0-9a-fA-F]{6}',p['color']),'请检查名称或颜色')
+        for vec in (p['center'],p['rotation'],p['size'],*p['vertices']):
+            require(all(math.isfinite(x) and abs(x)<=10000 for x in vec),'数值越界')
+        require(min(p['size'])>=.001 and 0<=p['bevel']<=min(p['size'])*.49,'尺寸或倒角无效')
+        n=len(p['vertices'])
+        budget+=n+sum(map(len,p['faces']))
+        require(budget<=30000,'网格过大')
+        if p['kind']=='mesh':
+            require(n>=3 and p['faces'] and p['size']==(1,1,1),'自定义网格直接使用局部坐标，不填尺寸')
+            for face in p['faces']:
+                require(3<=len(face)<=32 and len(set(face))==len(face) and min(face)>=0 and max(face)<n,'网格面索引无效')
+        else:require(not n and not p['faces'],'仅 mesh 可传顶点和面')
+        parts.append(p)
+    return json.dumps(parts,ensure_ascii=False,allow_nan=False)
+
+def build_blend(exe,spec):
+    import tempfile
+    import approval
+    with tempfile.TemporaryDirectory(dir=paper.home) as temp:
+        root=Path(temp)
+        script=root/'scene.py';source=root/'parts.json';file=root/'result.blend'
+        script.write_text(SCENE,encoding='utf8')
+        source.write_text(spec,encoding='utf8')
+        r=subprocess.run([str(exe),'--background','--factory-startup','--disable-autoexec',
+            '--python-exit-code','1','--python',str(script),'--',str(source),str(file)],
+            cwd=root,env=approval.child_env(),timeout=110,stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        require(r.returncode==0 and file.exists(),'Blender 建模失败，检查版本和模型数据')
+        paper.ordinary(file)
+        require(64<file.stat().st_size<=128*2**20,'模型输出大小异常')
+        data=file.read_bytes()
+        require(data.startswith(b'BLENDER'),'模型输出无效')
+        return data
+
+async def model(name,items,open_after):
+    import approval,asyncio,space
+    spec=scene_spec(items)
+    dst=space.desktop_file(name,{'.blend'})
+    require(not approval.busy,'请先处理已有的确认')
+    approval.busy=True
+    try:
+        exe,key=approval.resolve_apps('软件','Blender')[0]
+        log,deadline=approval.start('Blender 建模',name,'电脑弹窗')
+        msg=f'PaperLink · Blender 建模\n{exe}\n新建 {len(items)} 个物体，另存到 {dst}（同名自动编号）。\n不读写当前工程。'+('完成后另开窗口显示。' if open_after else '仅生成文件。')
+        try:ok=await asyncio.wait_for(approval.popup(msg),approval.TTL)
+        except Exception:
+            log('确认未完成');raise
+        if not ok or time.monotonic()>=deadline:
+            log('未批准');return dict(status='未执行，不要自动重试')
+        log('已确认，开始核验')
+        try:
+            require(approval.resolve_apps('软件','Blender')[0]==(exe,key),'授权已变化')
+            approval.signal_pet('model')
+            raw=await asyncio.to_thread(build_blend,exe,spec)
+            require(space.desktop_file(name,{'.blend'})==dst,'桌面已变更')
+            result=space.publish_bytes(name,raw,{'.blend'})
+        except BaseException:
+            log('建模未完成，请检查桌面');raise
+        result.update(objects=len(items),opened=False)
+        if open_after:
+            try:
+                out=space.desktop_file(result['name'].split('/',1)[1],{'.blend'})
+                paper.ordinary(out)
+                require(approval.resolve_apps('软件','Blender')[0]==(exe,key) and space.filehash(out)==result['sha256'],'启动前校验失败')
+                approval.spawn(exe,['--factory-startup','--disable-autoexec',str(out)],exe.parent)
+                result['opened']=True
+            except Exception:result['warning']='已保存，未能请求打开'
+        try:log(result['name']+' 已校验')
+        except OSError:result['warning_log']='结果写入记录失败'
+        return result
+    finally:approval.busy=False

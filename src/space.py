@@ -77,3 +77,128 @@ def diagnostics(section):
     if section not in ('系统状态','安装信息'):raise ValueError('未知查询')
     return {'data':json.loads(ops.powershell(section))}
 
+
+
+# Byte delivery. Transfer storage is independent of MCP connection lifetimes.
+import hashlib,base64,io,zipfile,re,tempfile
+from contextlib import contextmanager
+MiB=1<<20
+OFFICE={'.docx':'word/document.xml','.xlsx':'xl/workbook.xml','.pptx':'ppt/presentation.xml'}
+DELIVERY=set(OFFICE)|{'.pdf','.png','.jpg','.jpeg','.txt','.md'}
+
+def desktop_file(name,formats):
+    import paper
+    paper.component(name)
+    if len(name)>145 or Path(name).suffix.lower() not in formats:
+        raise ValueError('不支持此文件名或格式')
+    for label,folder,_ in paper.roots():
+        if label=='桌面' and folder==paper.desktop_path():
+            return paper.validroot(folder)/name
+    raise ValueError('请在授权目录添加我的桌面')
+
+def validate_bytes(data,ext):
+    if ext in OFFICE:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            entries=z.infolist()
+            if len(entries)>4096 or sum(x.file_size for x in entries)>128*MiB:
+                raise ValueError('文档解压后过大')
+            if not data.startswith(b'PK\x03\x04') or not {OFFICE[ext],'[Content_Types].xml'}<=set(z.namelist()):
+                raise ValueError('Office 格式不匹配')
+            seen=set()
+            for item in entries:
+                n=item.filename.lower()
+                if n in seen or '\\' in n or '..' in n.split('/') or n.startswith('/') or any(x in n for x in ('vbaproject','activex/','embeddings/','macrosheets/')):
+                    raise ValueError('不接收重复部件、宏或嵌入对象')
+                seen.add(n)
+                chunk=z.read(item)
+                if n.endswith(('.xml','.rels')):
+                    body=chunk.replace(b'\0',b'').lower()
+                    if any(x in body for x in (b'macroenabled',b'vbaproject',b'ddeauto',b'ddelink',b'oleobject',b'attachedtemplate',b'<!doctype')):
+                        raise ValueError('不接收活动内容')
+    elif ext in ('.txt','.md'):
+        if b'\0' in data:raise ValueError('非 UTF-8 文本')
+        data.decode('utf-8-sig')
+    elif ext=='.pdf':
+        if not data.startswith(b'%PDF-') or b'%%EOF' not in data[-1024:]:raise ValueError('PDF 不完整')
+    elif ext=='.png':
+        if not data.startswith(b'\x89PNG\r\n\x1a\n') or not data.endswith(b'IEND\xaeB\x60\x82'):raise ValueError('PNG 不完整')
+    elif ext not in ('.jpg','.jpeg') or not data.startswith(b'\xff\xd8\xff') or not data.endswith(b'\xff\xd9'):
+        raise ValueError('图像格式不匹配')
+
+def filehash(p):
+    with p.open('rb') as fp:return hashlib.file_digest(fp,'sha256').hexdigest()
+
+def publish_bytes(name,data,formats):
+    import paper
+    p=desktop_file(name,formats)
+    sha=hashlib.sha256(data).hexdigest()
+    fp=tempfile.NamedTemporaryFile(dir=p.parent,prefix='PL-',suffix='.tmp',delete=False)
+    tmp=Path(fp.name)
+    try:
+        with fp:
+            fp.write(data);fp.flush();os.fsync(fp.fileno())
+        if filehash(tmp)!=sha:raise ValueError('落盘校验失败')
+        for i in range(1,1001):
+            dst=desktop_file(name if i==1 else f'{p.stem} ({i}){p.suffix}',formats)
+            if dst.parent!=tmp.parent:raise ValueError('桌面已变更')
+            try:
+                if os.name=='nt':tmp.rename(dst)
+                else:os.link(tmp,dst);tmp.unlink()
+            except FileExistsError:
+                paper.ordinary(dst)
+                if dst.stat().st_size==len(data) and filehash(dst)==sha:break
+                continue
+            break
+        else:raise ValueError('同名过多')
+        paper.ordinary(dst)
+        if filehash(dst)!=sha:raise ValueError('校验失败，请检查桌面文件')
+        return dict(status='已校验',name='桌面/'+dst.name,bytes=len(data),sha256=sha)
+    finally:tmp.unlink(missing_ok=True)
+
+@contextmanager
+def delivery_lock(root):
+    import paper
+    root.mkdir(exist_ok=True)
+    paper.ordinary(root,True)
+    path=root/'transfer.lock'
+    if os.path.lexists(path):paper.ordinary(path)
+    with path.open('a+b') as lock:
+        lock.seek(0)
+        if os.name=='nt':
+            import msvcrt
+            msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        else:
+            import fcntl
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        yield
+
+def deliver(name,sha256,size,offset,chunk_b64):
+    import paper
+    target=desktop_file(name,DELIVERY)
+    if not re.fullmatch('[0-9a-f]{64}',sha256) or not 0<=offset<size<=32*MiB or len(chunk_b64)>349528:
+        raise ValueError('检查小写 SHA-256、大小和分块位置')
+    block=base64.b64decode(chunk_b64,validate=True)
+    if not 0<len(block)<=262144 or offset+len(block)>size:raise ValueError('无效块长')
+    root=paper.home/'incoming-v1'
+    key=hashlib.sha256(f'{name}\n{sha256}\n{size}'.encode()).hexdigest()
+    part=root/(key+'.part')
+    with delivery_lock(root):
+        space=count=0
+        for f in root.glob('*.part'):
+            if not re.fullmatch(r'[0-9a-f]{64}\.part',f.name):continue
+            paper.ordinary(f)
+            if time.time()-f.stat().st_mtime>86400:f.unlink();continue
+            space+=f.stat().st_size;count+=1
+        if os.path.lexists(part):paper.ordinary(part)
+        current=part.stat().st_size if part.exists() else 0
+        if offset==0 and current:part.unlink();space-=current;current=0;count-=1
+        if current!=offset:raise ValueError('块位置不符，下一偏移 '+str(current))
+        if space+len(block)>96*MiB or (not current and count>=24):raise ValueError('暂存已满')
+        with part.open('ab' if current else 'xb') as fp:fp.write(block)
+        if offset+len(block)<size:return dict(next_offset=offset+len(block))
+        try:
+            raw=part.read_bytes()
+            if len(raw)!=size or hashlib.sha256(raw).hexdigest()!=sha256:raise ValueError('文件校验失败，未交付')
+            validate_bytes(raw,target.suffix.lower())
+            return publish_bytes(name,raw,DELIVERY)
+        finally:part.unlink(missing_ok=True)

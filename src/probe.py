@@ -16,16 +16,31 @@ async def test():
         f=folder/'paper.py'
         shutil.copyfile(Path(__file__).with_name('paper.py'),f)
         for n in ('approval.py','pl3_actions.py','space.py'):shutil.copyfile(Path(__file__).with_name(n),folder/n)
+        # Test only against a temporary directory; no access to the real desktop.
+        testdesk=folder/'desktop';testdesk.mkdir()
+        code=f.read_text(encoding='utf8')
+        f.write_text(code.replace("    app.run(transport='stdio')","    desktop_path=lambda:home/'desktop'\n    app.run(transport='stdio')"),encoding='utf8')
         params=StdioServerParameters(command=sys.executable,args=[str(f)],env={'PYTHONUTF8':'1'})
         async with stdio_client(params) as (r,wr),ClientSession(r,wr) as s:
             await s.initialize()
-            assert len((await s.list_tools()).tools)==12
+            assert len((await s.list_tools()).tools)==14
             async def call(tool,error=False,**kwargs):
                 out=await s.call_tool(tool,kwargs)
                 assert bool(out.isError)==error,(tool,str(out.content)[:240])
                 if not error and tool!='save_new_draft': return json.loads(out.content[0].text)
-            assert (await call('confirmation_status'))['version']=='5.1'
+            assert (await call('confirmation_status'))['version']=='5.2'
             assert (await call('find_documents',keyword='a.txt'))['total']==1
+            import base64,hashlib
+            blob=('排版不变'*6000).encode()
+            sha=hashlib.sha256(blob).hexdigest()
+            (folder/'readers.json').write_text(json.dumps([['桌面',str(testdesk),False]]))
+            for offset in range(0,len(blob),49152):
+                res=await call('deliver_file',name='稿.md',size=len(blob),offset=offset,sha256=sha,
+                    chunk_b64=base64.b64encode(blob[offset:offset+49152]).decode())
+                if offset==0:assert res['next_offset']==49152
+            assert res['sha256']==sha and (testdesk/'稿.md').read_bytes()==blob
+            await call('blender_model',True,name='sample.blend',objects=[dict(kind='sphere')])
+            allow(False)
             assert (await call('list_launchers'))['apps']==[]
             await call('open_item',True,kind='软件',target='never-registered')
             await call('computer_report',True,section='无效请求')

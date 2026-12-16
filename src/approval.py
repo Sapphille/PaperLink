@@ -37,26 +37,165 @@ def local(action,target,plan,ask):
     msg,commit=plan
     log,end=start(action,target,'控制台')
     return finish(log,ask(action,msg+'\n90 秒内有效。'),end,commit)
+
+
+# Companion protocol v1. No document data, commands or responses to approvals.
+EVENTS={
+    'read':(1,'read','我在看资料，稍等一下。'),
+    'write':(2,'sit','我来整理这份稿子。'),
+    'send':(3,'held','文件正在送到桌面。'),
+    'model':(4,'stretch','模型正在搭建中。'),
+    'review':(5,'surprised','请看电脑上的单次确认。'),
+    'done':(6,'happy','这一步完成啦。'),
+    'delivered':(7,'wink','已经送到桌面，核对过啦。'),
+    'error':(8,'cry','这一步没完成，看看聊天提示吧。'),
+    'cancel':(9,'idle','这次先不执行。'),
+    'preview':(10,'smile','预览好了，原稿还没动。'),
+    'ready':(11,'happy','模型建好了，去桌面看看吧。'),
+    'chat':(12,'surprised','请在聊天里核对这次请求。'),
+    'test':(13,'wink','收到，工作提醒已连接。'),
+}
+PHOTO=r'''
+def avatar(root,path,size):
+    if not path:return None
+    try:
+        img=tk.PhotoImage(master=root,file=path)
+        step=max(1,(max(img.width(),img.height())+size-1)//size)
+        return img.subsample(step,step)
+    except Exception:return None
+'''
+CARD=PHOTO+r'''
+import tkinter as tk,sys,threading,queue,json,time,ctypes
+from ctypes import wintypes as W
+events=queue.Queue()
+def listen():
+    for line in sys.stdin.buffer:events.put(json.loads(line))
+    events.put(None)
+threading.Thread(target=listen,daemon=True).start()
+u=ctypes.windll.user32
+root=tk.Tk();root.withdraw();root.overrideredirect(True)
+root.attributes('-topmost',True)
+root.configure(bg='#cc9c64')
+label=tk.Label(root,bg='#fff9ec',fg='#56341b',font=('Microsoft YaHei UI',10),compound='left',padx=10,pady=6)
+label.pack(padx=1,pady=1)
+root.bind('<Button-1>',lambda e:root.withdraw())
+until=minimum=0;hwnd=0;end=False;pending=None
+def tick():
+    global until,minimum,hwnd,end,pending
+    now=time.monotonic()
+    while not events.empty():
+        event=events.get()
+        if event is None:end=True
+        elif not hwnd and pending is not None:events.put(event);break
+        else:pending=event
+    if pending and now>=minimum:
+        hwnd,path,line,seconds=pending;pending=None
+        label.pic=avatar(root,path,54)
+        label.configure(text='  '+line,image=label.pic or '')
+        root.update_idletasks()
+        minimum=now+.6;until=now+seconds
+        if u.IsWindowVisible(W.HWND(hwnd)):
+            root.deiconify()
+    r=W.RECT()
+    if now>=until or not hwnd or not u.IsWindowVisible(W.HWND(hwnd)) or not u.GetWindowRect(W.HWND(hwnd),ctypes.byref(r)):
+        root.withdraw()
+        if end and pending is None:root.destroy();return
+    elif root.state()!='withdrawn':
+        width=root.winfo_reqwidth();height=root.winfo_reqheight()
+        x=max(0,min(root.winfo_screenwidth()-width,(r.left+r.right-width)//2))
+        y=max(0,min(root.winfo_screenheight()-height,r.top-height-4 if r.top>height else r.bottom+4))
+        root.geometry('+%d+%d'%(x,y))
+    root.after(100,tick)
+tick();root.mainloop()
+'''
+
+def companion():
+    if os.name!='nt' or not (paper.home/'paperlink.dpapi').is_file() or (paper.home/'companion.off').exists():return None
+    import ctypes as c
+    from ctypes import wintypes as w
+    u,k=c.windll.user32,c.windll.kernel32
+    u.FindWindowW.restype=w.HWND;k.OpenProcess.restype=w.HANDLE
+    hwnd=u.FindWindowW(None,APPS['pet.exe']+'桌宠')
+    if not hwnd or not u.IsWindowVisible(w.HWND(hwnd)):return None
+    pid=w.DWORD()
+    u.GetWindowThreadProcessId(w.HWND(hwnd),c.byref(pid))
+    h=k.OpenProcess(0x1000,False,pid)
+    if not h:return None
+    try:
+        buf=c.create_unicode_buffer(32768);size=w.DWORD(len(buf))
+        if not k.QueryFullProcessImageNameW(w.HANDLE(h),0,buf,c.byref(size)):return None
+        p=Path(buf.value)
+        if p.name.lower()!='pet.exe' or not p.is_absolute() or str(p).startswith('\\\\') or k.GetDriveTypeW(p.anchor)!=3:return None
+        return hwnd,p.parent/'data'/'assets'
+    finally:k.CloseHandle(w.HANDLE(h))
+
+def picture(folder,pose):
+    p=folder/(pose+'.png')
+    try:
+        if not p.is_file() or p.resolve()!=p or p.stat().st_size>6*2**20:return ''
+        paper.ordinary(p)
+        with p.open('rb') as fp:head=fp.read(24)
+        if head[:8]!=b'\x89PNG\r\n\x1a\n' or max(int.from_bytes(head[i:i+4],'big') for i in (16,20))>2048:return ''
+        return str(p)
+    except Exception:return ''
+
+_card=None
+def signal_pet(event):
+    global _card
+    try:
+        info=companion()
+        if not info:return ''
+        import ctypes as c
+        from ctypes import wintypes as w
+        hwnd,folder=info
+        code,pose,line=EVENTS[event]
+        u=c.windll.user32
+        msg=u.RegisterWindowMessageW('PaperLink.Companion.v1')
+        answer=c.c_size_t()
+        if not msg:return ''
+        ok=u.SendMessageTimeoutW(w.HWND(hwnd),msg,code,0,2,120,c.byref(answer))
+        if not ok:return ''
+        if answer.value==5201:return '本体'
+        if event=='review' and _card is None:return '确认卡'
+        if _card is None or _card.poll() is not None:
+            _card=subprocess.Popen([sys.executable,'-I','-B','-c',CARD],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,env=child_env(),creationflags=subprocess.CREATE_NO_WINDOW)
+        duration=90 if event in ('model','chat') else 20 if code<=3 else .1 if event=='review' else 4
+        _card.stdin.write((json.dumps([hwnd,picture(folder,pose),line,duration])+'\n').encode())
+        _card.stdin.flush()
+        return '提示卡'
+    except Exception:return ''
+
+def review_picture():
+    try:
+        info=companion()
+        if info:return picture(info[1],'surprised')
+    except Exception:pass
+    return ''
+
 async def popup(message):
     if os.name!='nt':return False
+    signal_pet('review')
     env={k:v for k,v in os.environ.items() if k.upper() in ('PATH','SYSTEMROOT','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA')}
     proc=await asyncio.create_subprocess_exec(sys.executable,'-I','-B','-c',DIALOG,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,creationflags=subprocess.CREATE_NO_WINDOW)
     try:
-        out,_=await proc.communicate(message.encode('utf8'))
+        out,_=await proc.communicate(json.dumps([message,review_picture()]).encode('utf8'))
         return proc.returncode==0 and out==b'once'
     finally:
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
-DIALOG=r"""
+DIALOG=PHOTO+r"""
 import tkinter as tk,sys
 from tkinter import ttk
-msg=sys.stdin.buffer.read().decode('utf8')
+import json
+msg,path=json.load(sys.stdin.buffer)
 w=tk.Tk()
-w.title('PaperLink 5.1  ·  单次确认')
+w.title('PaperLink 5.2  ·  单次确认')
 w.attributes('-topmost',True)
 frame=ttk.Frame(w,padding=20);frame.pack(fill='both',expand=True)
-ttk.Label(frame,text='请核对这一项操作',font=('Microsoft YaHei',14,'bold')).pack(anchor='w')
+pic=avatar(w,path,48)
+ttk.Label(frame,text='  请核对这一项操作' if pic else '请核对这一项操作',image=pic or '',compound='left',font=('Microsoft YaHei',14,'bold')).pack(anchor='w')
 if msg.startswith(('PaperLink · 写回原文件','PaperLink · 还原原文件','PaperLink · 整稿覆盖原文件')):
     area=ttk.Frame(frame);area.pack(fill='both',expand=True,pady=8)
     text=tk.Text(area,width=max(34,min(76,(w.winfo_screenwidth()-130)//12)),height=max(6,min(18,(w.winfo_screenheight()-280)//27)),wrap='char',font=('Microsoft YaHei UI',10))
@@ -100,6 +239,7 @@ async def request(ctx,action,target,channel):
         message=f'PaperLink  ·  {action}\n{msg}\n仅本次有效。'
         try:
             if mode=='聊天表单':
+                signal_pet('chat')
                 number=str(secrets.randbelow(900000)+100000)
                 answer=await asyncio.wait_for(ctx.elicit(message=message+'\n如同意，请在 90 秒内输入 '+number+'。请勿在聊天正文发送。',schema=Response),TTL)
                 ok=answer.action=='accept' and answer.data.confirmation==number
@@ -150,8 +290,10 @@ def registrations():
 def catalog():
     entries=registrations()
     return dict(apps=sorted(entries),groups={mode:sorted(k for k,v in entries.items() if mode in v['modes']) for mode in MODES if any(mode in v['modes'] for v in entries.values())})
+def child_env():
+    return {k:v for k,v in os.environ.items() if k.upper() in {'SYSTEMROOT','SYSTEMDRIVE','WINDIR','PATH','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','PUBLIC','HOMEDRIVE','HOMEPATH','PROGRAMFILES','PROGRAMFILES(X86)','COMMONPROGRAMFILES','PROGRAMW6432','USERNAME','COMPUTERNAME','USERDOMAIN','LANG','OS','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS'}}
 def spawn(exe,args,folder):
-    env={k:v for k,v in os.environ.items() if k.upper() in {'SYSTEMROOT','SYSTEMDRIVE','WINDIR','PATH','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','PUBLIC','HOMEDRIVE','HOMEPATH','PROGRAMFILES','PROGRAMFILES(X86)','COMMONPROGRAMFILES','PROGRAMW6432','USERNAME','COMPUTERNAME','USERDOMAIN','LANG','OS','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS'}}
+    env=child_env()
     subprocess.Popen([str(exe),*args],cwd=str(folder),env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)
 def appkey(p):
     import hashlib
@@ -229,7 +371,18 @@ def shortcuts(page):
     line=ttk.Frame(page);line.pack(anchor='w')
     ttk.Button(line,text='添加或重新登记软件',command=add).pack(side='left')
     ttk.Button(line,text='取消选中授权',command=remove).pack(side='left',padx=8)
-    ttk.Label(page,text='先勾选需要加入的组合，再添加软件。夏彦选择 pet.exe。软件升级后如校验变化，请重新登记。',wraplength=490).pack(anchor='w',pady=10)
+    ttk.Label(page,text='建模请登记 blender.exe。桌宠提醒无需登记，快捷启动请选择 pet.exe。程序升级后如校验变化，请重新登记。',wraplength=490).pack(anchor='w',pady=10)
+    marker=paper.home/'companion.off'
+    enabled=tk.BooleanVar(value=not marker.exists())
+    def switch():
+        if enabled.get():marker.unlink(missing_ok=True)
+        else:marker.touch()
+    line=ttk.Frame(page);line.pack(anchor='w')
+    ttk.Checkbutton(line,text='联动运行中的桌宠',variable=enabled,command=switch).pack(side='left')
+    def preview():
+        mode=signal_pet('test')
+        messagebox.showinfo('桌宠联动',('已请求显示 · '+mode) if mode else '请先启用联动并显示桌宠。')
+    ttk.Button(line,text='测试提醒',command=preview).pack(side='left',padx=8)
     show()
 
 # Document changes are computed in memory, then reviewed on the Windows desktop.

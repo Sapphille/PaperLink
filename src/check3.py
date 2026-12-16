@@ -287,4 +287,74 @@ class Checks(unittest.TestCase):
             asyncio.run(paper.replace_document(self.key,a.digest(b'original'),'整稿覆盖',new_text='new'))
             backup.assert_not_called()
             self.assertEqual(self.dfile.read_bytes(),b'original')
+    def test_raw_docx(self):
+        import io,zipfile,hashlib,base64,approval
+        from docx import Document
+        from docx.opc.part import Part
+        from docx.opc.constants import RELATIONSHIP_TYPE as RT,CONTENT_TYPE as CT
+        from docx.opc.packuri import PackURI
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        doc=Document()
+        doc.add_heading('版式核验',0)
+        doc.add_table(rows=1,cols=2).cell(0,1).text='表格'
+        line=doc.add_paragraph()
+        line.add_run('样张').bold=True
+        ref=OxmlElement('w:footnoteReference');ref.set(qn('w:id'),'1')
+        line.add_run()._r.append(ref)
+        part=Part(PackURI('/word/footnotes.xml'),CT.WML_FOOTNOTES,
+            '<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:t>注释</w:t></w:r></w:p></w:footnote></w:footnotes>'.encode(),doc.part.package)
+        doc.part.relate_to(part,RT.FOOTNOTES)
+        doc.add_picture(io.BytesIO(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')))
+        stream=io.BytesIO();doc.save(stream);raw=stream.getvalue()
+        sha=hashlib.sha256(raw).hexdigest()
+        name='样张.docx'
+        with patch.object(approval,'signal_pet') as signal:
+            for i in range(0,len(raw),8192):
+                r=paper.deliver_file(name,sha,len(raw),i,base64.b64encode(raw[i:i+8192]).decode())
+                if 'next_offset' in r:self.assertFalse((self.d/name).exists())
+            self.assertEqual([x.args[0] for x in signal.call_args_list],['send','delivered'])
+        self.assertEqual(r['sha256'],sha)
+        self.assertEqual((self.d/name).read_bytes(),raw)
+        with zipfile.ZipFile(self.d/name) as z:
+            self.assertIn('word/media/image1.png',z.namelist())
+            self.assertIn('word/footnotes.xml',z.namelist())
+        self.assertEqual(Document(self.d/name).tables[0].cell(0,1).text,'表格')
+    def test_delivery_limits(self):
+        import base64,hashlib,space
+        raw=b'new';sha=hashlib.sha256(raw).hexdigest()
+        for name in ['x.docx','x.exe','../a.md','a.cmd','x.png','x.blend','x.txt:extra','a.lnk']:
+            self.assertRaises(Exception,space.deliver,name,sha,3,0,'bmV3')
+        for digest,offset,chunk in [('0'*64,0,'bmV3'),(sha,0,'!!'),(sha,1,'YQ==')]:
+            self.assertRaises(ValueError,space.deliver,'a.txt',digest,3,offset,chunk)
+        for _ in range(2):
+            self.assertEqual(space.deliver('a.txt',sha,3,0,'bmV3')['name'],'桌面/a (2).txt')
+        self.assertEqual(self.dfile.read_bytes(),b'original')
+        self.assertFalse((self.d/'a (3).txt').exists())
+        self.readers.write_text('[]')
+        self.assertRaises(ValueError,space.deliver,'a.txt',sha,3,0,'bmV3')
+    def test_model(self):
+        import approval as a,asyncio
+        from unittest.mock import AsyncMock
+        for data in [dict(kind='python'),dict(kind='box',code='x'),dict(kind='box',size=[0,1,1]),dict(kind='mesh',vertices=[[0,0,0]]*3,faces=[[0,1,3]])]:
+            with self.assertRaises(ValueError):ops.scene_spec([paper.Part(**data)])
+        items=[paper.Part(kind='sphere')]
+        compile(ops.SCENE,'scene','exec')
+        with patch.object(a,'resolve_apps',return_value=[(Path('blender.exe'),'key')]),patch.object(a,'popup',AsyncMock(return_value=False)),patch.object(ops,'build_blend') as build:
+            self.assertIn('未执行',asyncio.run(paper.blender_model('样稿.blend',items))['status'])
+            build.assert_not_called()
+        with patch.object(a,'resolve_apps',side_effect=[[(Path('blender.exe'),'key')],[(Path('blender.exe'),'changed')]]),patch.object(a,'popup',AsyncMock(return_value=True)),patch.object(ops,'build_blend') as build:
+            self.assertRaises(ValueError,asyncio.run,paper.blender_model('样稿.blend',items))
+            build.assert_not_called()
+    def test_events(self):
+        import approval as a,asyncio
+        from unittest.mock import AsyncMock
+        compile(a.CARD,'card','exec')
+        self.assertEqual(sorted(v[0] for v in a.EVENTS.values()),list(range(1,14)))
+        with patch.object(a,'signal_pet') as notify,patch.object(a,'popup',AsyncMock(return_value=False)):
+            paper.read_draft(self.key)
+            self.assertRaises(Exception,paper.read_draft,'桌面/不存在.txt')
+            asyncio.run(paper.request_action('删除',self.key,None,'电脑'))
+            self.assertEqual([x.args[0] for x in notify.call_args_list],['read','done','read','error','cancel'])
+            ops.recycle.assert_not_called()
 if __name__=='__main__':unittest.main()
