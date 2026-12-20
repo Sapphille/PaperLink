@@ -1,0 +1,41 @@
+name: PaperLink Windows package tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['*.plupdate', '.github/workflows/windows-check.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install "mcp>=1.12,<2" python-docx openpyxl pypdf reportlab pywin32
+      - name: Verify candidate and run isolated tests
+        shell: python
+        run: |
+          import hashlib, json, pathlib, subprocess, sys, tempfile
+          candidates = list(pathlib.Path('.').glob('*.plupdate'))
+          def version(path):
+              return tuple(map(int, json.loads(path.read_bytes())['version'].split('.')))
+          package = max(candidates, key=version)
+          raw = package.read_bytes()
+          assert hashlib.sha256(raw).hexdigest() == package.stem
+          print(package, version(package))
+          files = json.loads(raw)['files']
+          assert set(files) == {'paper.py','approval.py','pl3_actions.py','panel.py','space.py','updater.py','check3.py','probe.py'}
+          with tempfile.TemporaryDirectory(dir='.') as tmp:
+              for name, data in files.items():
+                  compile(data, name, 'exec')
+                  (pathlib.Path(tmp)/name).write_text(data, encoding='utf8')
+              for script in ('check3.py','probe.py'):
+                  subprocess.run([sys.executable,'-B','-s',script],cwd=tmp,check=True,timeout=120)
