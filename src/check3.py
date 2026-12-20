@@ -412,4 +412,149 @@ class Checks(unittest.TestCase):
         self.assertIn('删',read('修订'))
         self.assertIn('注释',read('附文'))
         self.assertIn('commentRangeStart',read('格式'))
+    def test_resume7(self):
+        import space,hashlib,base64
+        raw=b'first last';sha=hashlib.sha256(raw).hexdigest()
+        def send(i,b):return space.deliver('ok.txt',sha,len(raw),i,base64.b64encode(b).decode())
+        self.assertEqual(send(0,raw[:6])['next_offset'],6)
+        self.assertEqual(send(-1,b'')['next_offset'],6)
+        self.assertEqual(send(0,raw[:6])['next_offset'],6)
+        self.assertRaises(ValueError,send,0,b'wrong')
+        self.assertFalse((self.d/'ok.txt').exists())
+        self.assertEqual(send(6,raw[6:])['sha256'],sha)
+        self.assertEqual((self.d/'ok.txt').read_bytes(),raw)
+        self.assertRaises(ValueError,space.deliver,'big.txt',sha,space.MAX_FILE+1,-1,'')
+    def test_embedded7(self):
+        import space,zipfile,io,approval as a
+        from docx import Document
+        from openpyxl import Workbook
+        wb=Workbook();wb.active['A1']='示例';xlsx=io.BytesIO();wb.save(xlsx)
+        doc=Document();doc.add_paragraph('需要调整的文字');sample=io.BytesIO();doc.save(sample)
+        def embed(child,program='Excel.Sheet.12',target='embeddings/item.xlsx'):
+            out=io.BytesIO()
+            with zipfile.ZipFile(sample) as src,zipfile.ZipFile(out,'w') as dest:
+                for n in src.namelist():
+                    data=src.read(n)
+                    if n=='word/document.xml':
+                        data=data.replace(b'</w:body>',('<w:p><w:r><w:object><o:OLEObject xmlns:o="urn:schemas-microsoft-com:office:office" Type="Embed" ProgID="'+program+'" r:id="rIdTest"/></w:object></w:r></w:p></w:body>').encode())
+                    if n=='word/_rels/document.xml.rels':
+                        data=data.replace(b'</Relationships>',('<Relationship Id="rIdTest" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="'+target+'"/></Relationships>').encode())
+                    if n=='[Content_Types].xml':
+                        data=data.replace(b'</Types>',b'<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/></Types>')
+                    dest.writestr(n,data)
+                dest.writestr('word/embeddings/item.xlsx',child)
+            return out.getvalue()
+        raw=embed(xlsx.getvalue());space.validate_bytes(raw,'.docx')
+        updated=a.word_change(raw,[('需要调整','已经调整')])
+        with zipfile.ZipFile(io.BytesIO(updated)) as z:self.assertEqual(z.read('word/embeddings/item.xlsx'),xlsx.getvalue())
+        self.assertRaises(ValueError,space.validate_bytes,embed(xlsx.getvalue(),'Package'),'.docx')
+        self.assertRaises(ValueError,space.validate_bytes,embed(xlsx.getvalue(),target='https://invalid.example/test'),'.docx')
+        with zipfile.ZipFile(xlsx,'a') as zz:zz.writestr('xl/vbaProject.bin',b'inert')
+        self.assertRaises(ValueError,space.validate_bytes,embed(xlsx.getvalue()),'.docx')
+    def test_layout7(self):
+        import io,approval as a,zipfile
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        doc=Document()
+        doc.add_paragraph('一样')
+        doc.add_paragraph('一样')
+        doc.add_paragraph('下一段')
+        p=doc.add_paragraph()
+        def anchor(tag):
+            e=OxmlElement('w:'+tag);e.set(qn('w:id'),'7');p._p.append(e)
+        p.add_run('前文')
+        anchor('commentRangeStart');p.add_run('批注句').bold=True;anchor('commentRangeEnd')
+        mark=OxmlElement('w:footnoteReference');mark.set(qn('w:id'),'1');p.add_run()._r.append(mark)
+        p.add_run('后文')
+        rev=OxmlElement('w:ins');rev.set(qn('w:id'),'2');p._p.append(rev)
+        r=OxmlElement('w:r');rev.append(r);t=OxmlElement('w:t');t.text='修订';r.append(t)
+        prot=OxmlElement('w:documentProtection');prot.set(qn('w:enforcement'),'0');doc.settings.element.append(prot)
+        b=io.BytesIO();doc.save(b);raw=b.getvalue()
+        changes=[('一样','不同'),('下一段\n前文','下段\n开头'),('批注句','修改句'),('后文','结尾')]
+        updated=a.prepare_change(raw,'.docx',changes,[2,0,0,0])
+        paragraphs=Document(io.BytesIO(updated)).paragraphs
+        self.assertEqual([p.text for p in paragraphs[:3]],['一样','不同','下段'])
+        self.assertTrue(paragraphs[3].runs[1].bold)
+        with zipfile.ZipFile(io.BytesIO(updated)) as z:
+            xml=z.read('word/document.xml').decode()
+            for part in ('commentRangeStart','commentRangeEnd','footnoteReference','修订','修改句','结尾'):self.assertIn(part,xml)
+        for changes in [[('一样','不同')],[('后文修订','替换')],[('前文批注句','整体替换')],[('下一段\n前文','合并')]]:
+            self.assertRaises(ValueError,a.prepare_change,raw,'.docx',changes)
+        prot.set(qn('w:enforcement'),'1');b=io.BytesIO();doc.save(b)
+        self.assertRaises(ValueError,a.prepare_change,b.getvalue(),'.docx',[('前文','调整')])
+    def test_management7(self):
+        import asyncio,approval as a
+        from unittest.mock import AsyncMock
+        def run(action,sources,target):
+            return asyncio.run(paper.manage_files(action,sources,target))
+        with patch.object(a,'popup',AsyncMock(return_value=False)):
+            run('复制',[self.key],'桌面/no.txt');self.assertFalse((self.d/'no.txt').exists())
+        with patch.object(a,'popup',AsyncMock(return_value=True)):
+            run('新建文件夹',[],'桌面/资料')
+            run('复制',[self.key],'桌面/资料/b.txt')
+            run('重命名',['桌面/资料/b.txt'],'桌面/资料/副本.txt')
+            run('重命名文件夹',['桌面/资料'],'桌面/材料')
+            run('压缩',[self.key,'桌面/材料/副本.txt'],'桌面/合集.zip')
+            self.assertEqual(paper.file_check('桌面/合集.zip')['count'],2)
+            run('解压',['桌面/合集.zip'],'桌面/解压')
+            self.assertEqual((self.d/'解压/副本.txt').read_bytes(),b'original')
+            self.assertRaises(ValueError,run,'复制',[self.key],'桌面/解压/副本.txt')
+            for n in ['资料/no.txt','桌面/../no.txt','桌面/x.exe','桌面/no.txt:stream']:
+                self.assertRaises(ValueError,run,'复制',[self.key],n)
+    def test_zip_guards7(self):
+        import io,space,zipfile
+        for name in ['../test.txt','x.exe','C:/x.txt','/x.txt','folder/CON.txt','folder\\test.txt','foo.zip']:
+            buf=io.BytesIO()
+            # Write a neutral placeholder to avoid platform path normalization at ZIP creation.
+            placeholder='x'*len(name)
+            with zipfile.ZipFile(buf,'w') as z:z.writestr(placeholder,b'x')
+            sample=buf.getvalue().replace(placeholder.encode(),name.encode())
+            with self.subTest(member=name):
+                with zipfile.ZipFile(io.BytesIO(sample)) as z:self.assertEqual(z.infolist()[0].orig_filename,name)
+                self.assertRaises(ValueError,space.validate_bytes,sample,'.zip')
+    def test_binary_restore7(self):
+        import asyncio,approval as a,contextlib
+        from unittest.mock import AsyncMock
+        old=b'%PDF-1.4\nold\n%%EOF';new=b'%PDF-1.4\nnew\n%%EOF'
+        p=self.d/'原.pdf';p.write_bytes(old)
+        (self.d/'新.pdf').write_bytes(new)
+        with contextlib.ExitStack() as stack:
+            if os.name!='nt':
+                fake=Mock();fake.CryptProtectData.side_effect=lambda b,*args:b;fake.CryptUnprotectData.side_effect=lambda b,*args:('',b)
+                stack.enter_context(patch.dict(sys.modules,{'win32crypt':fake}))
+                stack.enter_context(patch.object(a,'replace_file',os.replace))
+            stack.enter_context(patch.object(a,'popup',AsyncMock(return_value=True)))
+            result=asyncio.run(paper.replace_document('桌面/原.pdf',a.digest(old),'整稿覆盖',source='桌面/新.pdf',source_sha256=a.digest(new)))
+            self.assertEqual(p.read_bytes(),new)
+            asyncio.run(paper.edit_document('桌面/原.pdf',a.digest(new),[],'还原',result['backup_id']))
+            self.assertEqual(p.read_bytes(),old)
+    def test_revoked7(self):
+        import space,base64,hashlib
+        (self.d/'文件').mkdir()
+        def send():return space.deliver('桌面/文件/稿.txt',hashlib.sha256(b'abc').hexdigest(),3,0,'YWJj')
+        self.assertRaises(ValueError,send)
+        (paper.home/'allow-subdelivery').touch()
+        self.assertEqual(send()['name'],'桌面/文件/稿.txt')
+        _,commit=ops.manager_plan('复制',[self.key],'桌面/文件/第二份.txt')
+        self.readers.write_text('[]')
+        self.assertRaises(ValueError,commit)
+        self.assertFalse((self.d/'文件/第二份.txt').exists())
+    def test_conflict7(self):
+        _,commit=ops.manager_plan('移动',[self.key],'桌面/新.txt')
+        self.dfile.write_bytes(b'changed')
+        self.assertRaises(ValueError,commit)
+        self.assertFalse((self.d/'新.txt').exists())
+        ops.recycle.assert_not_called()
+    def test_progress7(self):
+        import asyncio,approval as a,base64
+        from unittest.mock import AsyncMock
+        with patch.object(a,'popup',AsyncMock(return_value=True)) as pop,patch.object(a,'seal_cursor',json.dumps),patch.object(a,'unseal_cursor',json.loads):
+            r=asyncio.run(paper.read_original(self.key,'',3,2))
+            self.assertEqual(base64.b64decode(r['chunk_b64']),b'igi')
+            self.assertEqual(r['next_offset'],5)
+            r=asyncio.run(paper.read_original(self.key,r['next_cursor'],3))
+            self.assertEqual(r['progress'],100)
+            self.assertFalse(r['next_cursor'])
+            pop.assert_awaited_once()
 if __name__=='__main__':unittest.main()

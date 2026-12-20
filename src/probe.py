@@ -23,13 +23,14 @@ async def test():
         params=StdioServerParameters(command=sys.executable,args=[str(f)],env={'PYTHONUTF8':'1'})
         async with stdio_client(params) as (r,wr),ClientSession(r,wr) as s:
             await s.initialize()
-            assert len((await s.list_tools()).tools)==15
+            assert len((await s.list_tools()).tools)==17
             assert 'read_original' in [t.name for t in (await s.list_tools()).tools]
             async def call(tool,error=False,**kwargs):
                 out=await s.call_tool(tool,kwargs)
                 assert bool(out.isError)==error,(tool,str(out.content)[:240])
                 if not error and tool!='save_new_draft': return json.loads(out.content[0].text)
-            assert (await call('confirmation_status'))['version']=='6.0'
+            assert (await call('file_check'))['version']=='7.0'
+            assert (await call('confirmation_status'))['version']=='7.0'
             assert (await call('find_documents',keyword='a.txt'))['total']==1
             import base64,hashlib
             blob=('排版不变'*6000).encode()

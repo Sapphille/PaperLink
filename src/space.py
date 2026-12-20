@@ -96,34 +96,140 @@ def desktop_file(name,formats):
             return paper.validroot(folder)/name
     raise ValueError('请在授权目录添加我的桌面')
 
-def validate_bytes(data,ext):
+
+import posixpath,codecs
+from urllib.parse import unquote
+from lxml import etree as ET
+MEDIA=set('.gif .bmp .webp .tif .tiff .mp3 .wav .m4a .aac .flac .ogg .mp4 .mov .webm .mkv .avi'.split())
+TEXT={'.txt','.md','.csv','.tsv','.srt','.vtt','.bib'}
+DELIVERY |= MEDIA|TEXT|{'.zip','.epub','.odt','.ods','.odp'}
+MAX_FILE=8*1024*MiB
+BLOCK=MiB
+MAX_OFFICE=256*MiB
+MAX_ZIP=2048*MiB
+def require(cond,why):
+    if not cond:raise ValueError(why)
+
+def archive_entries(z,limit=MAX_ZIP):
+    import paper
+    seen=set();total=0
+    require(0<len(z.infolist())<=10000,'压缩包为空或超过一万项')
+    for e in z.infolist():
+        name=e.filename.rstrip('/')
+        require('\\' not in e.orig_filename and e.orig_filename==e.filename and name and '\\' not in name and len(name.split('/'))<=12,'压缩包路径异常')
+        for part in name.split('/'):
+            if part!='.rels' or limit!=MAX_OFFICE:paper.component(part)
+        require(not e.flag_bits&1 and stat.S_IFMT(e.external_attr>>16) in (0,stat.S_IFREG,stat.S_IFDIR),'不接受加密、链接或设备文件')
+        require(name.casefold() not in seen,'压缩包内重名')
+        seen.add(name.casefold())
+        total+=e.file_size
+        require(total<=limit,'解压后的合计容量超过限制')
+        if not e.is_dir():yield e
+
+def xml_root(b):
+    root=ET.fromstring(b,ET.XMLParser(resolve_entities=False,no_network=True,load_dtd=False))
+    require(not root.getroottree().docinfo.doctype,'拒绝含 DTD 的 XML')
+    return root
+
+def office(source,ext,depth=0,budget=None):
+    """Accept only internal typed OOXML packages or plain PDF. Never activate an object."""
+    require(depth<=3,'内嵌附件超过三层')
+    if budget is None:budget=[MAX_OFFICE]
+    with zipfile.ZipFile(source) as z:
+        names=set(z.namelist())
+        require({OFFICE[ext],'[Content_Types].xml'}<=names,'Office 格式与扩展名不一致')
+        links={};objects=[];embedded=set()
+        for e in archive_entries(z,MAX_OFFICE):
+            budget[0]-=e.file_size
+            require(budget[0]>=0,'Office 含附件解压后超过256 MiB')
+            name=e.filename;n=unquote(name).lower()
+            require(not any(x in n for x in ('vbaproject','activex/','macrosheets/','_xmlsignatures/')),'含宏、控件或数字签名')
+            if '/embeddings/' in n:
+                child=Path(n).suffix
+                require(child in OFFICE or child=='.pdf','仅支持独立的 Office 或 PDF 附件，不接收不透明 OLE 二进制包')
+                embedded.add(name)
+                payload=z.read(e)
+                if child=='.pdf':
+                    validate_bytes(payload,child)
+                    require(not re.search(rb'/(?:JS|JavaScript|Launch|OpenAction|EmbeddedFile)\b',payload,re.I),'附件 PDF 含动作或嵌套内容')
+                else:office(io.BytesIO(payload),child,depth+1,budget)
+                continue
+            if re.fullmatch(r'(word|xl|ppt)/printersettings/printersettings\d+\.bin',n):continue
+            require(not n.endswith(('.exe','.dll','.cmd','.bat','.vbs','.lnk','.ps1','.msi','.hta','.js','.bin')),'含无法核对的二进制部件')
+            if not n.endswith(('.xml','.rels','.vml')):continue
+            require(e.file_size<=64*MiB,'XML 单部件超过64 MiB')
+            b=z.read(e);low=b.replace(b'\0',b'').lower()
+            require(b'<!doctype' not in low,'不接受 DTD')
+            if n.endswith('.rels') or n=='[content_types].xml':
+                require(not any(x in low for x in (b'macroenabled',b'vbaproject',b'activex',b'macrosheet',b'attachedtemplate')),'检测到宏、控件或外部模板')
+            if b'ddeauto' in low or b'ddelink' in low:
+                require(not re.search(rb'<(?:[a-z0-9]+:)?ddelink\b|(?:instrtext|instr=)[^<]*ddeauto',low),'检测到自动更新域')
+            if n.endswith('.rels'):
+                base=posixpath.dirname(posixpath.dirname(name))
+                owner=posixpath.join(base,posixpath.basename(name)[:-5])
+                for rel in xml_root(b):
+                    typ=rel.get('Type','').lower().split('/')[-1]
+                    if typ not in ('package','oleobject'):continue
+                    target=unquote(rel.get('Target',''))
+                    path=posixpath.normpath(posixpath.join(base,target)).lstrip('/')
+                    key=(owner,rel.get('Id'))
+                    require(rel.get('TargetMode','Internal')=='Internal' and path in names and '/embeddings/' in path.lower() and key not in links,'附件关系缺失、重复或链接到外部')
+                    links[key]=path
+            elif b'oleobject' in low:
+                for node in xml_root(b).iter():
+                    if not isinstance(node.tag,str) or ET.QName(node).localname.lower()!='oleobject':continue
+                    a={ET.QName(k).localname.lower():v for k,v in node.attrib.items()}
+                    require(a.get('type','embed').lower()=='embed' and 'link' not in a and a.get('autoupdate','0').lower() in ('0','false'),'不允许链接或自动更新对象')
+                    objects.append(((name,a.get('id')),a.get('progid','').lower()))
+        require(embedded==set(links.values()),'附件缺少有效引用')
+        allowed={'.xlsx':('excel.sheet.12',),'.docx':('word.document.12',),'.pptx':('powerpoint.show.12',),'.pdf':('acroexch.document','acroexch.document.dc','acroexch.document.11')}
+        for key,prog in objects:
+            require(prog in allowed.get(Path(links.get(key,'')).suffix.lower(),()),'内嵌对象类型与附件不符')
+        require(z.testzip() is None,'Office 压缩部件损坏')
+
+def validate_stream(f,ext,size):
+    require(0<size<=MAX_FILE and ext in DELIVERY,'格式不支持或超过8 GiB')
+    f.seek(0);head=f.read(64);f.seek(max(0,size-1024));tail=f.read();f.seek(0)
     if ext in OFFICE:
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            entries=z.infolist()
-            if len(entries)>4096 or sum(x.file_size for x in entries)>128*MiB:
-                raise ValueError('文档解压后过大')
-            if not data.startswith(b'PK\x03\x04') or not {OFFICE[ext],'[Content_Types].xml'}<=set(z.namelist()):
-                raise ValueError('Office 格式不匹配')
-            seen=set()
-            for item in entries:
-                n=item.filename.lower()
-                if n in seen or '\\' in n or '..' in n.split('/') or n.startswith('/') or any(x in n for x in ('vbaproject','activex/','embeddings/','macrosheets/')):
-                    raise ValueError('不接收重复部件、宏或嵌入对象')
-                seen.add(n)
-                chunk=z.read(item)
-                if n.endswith(('.xml','.rels')):
-                    body=chunk.replace(b'\0',b'').lower()
-                    if any(x in body for x in (b'macroenabled',b'vbaproject',b'ddeauto',b'ddelink',b'oleobject',b'attachedtemplate',b'<!doctype')):
-                        raise ValueError('不接收活动内容')
-    elif ext in ('.txt','.md'):
-        if b'\0' in data:raise ValueError('非 UTF-8 文本')
-        data.decode('utf-8-sig')
-    elif ext=='.pdf':
-        if not data.startswith(b'%PDF-') or b'%%EOF' not in data[-1024:]:raise ValueError('PDF 不完整')
-    elif ext=='.png':
-        if not data.startswith(b'\x89PNG\r\n\x1a\n') or not data.endswith(b'IEND\xaeB\x60\x82'):raise ValueError('PNG 不完整')
-    elif ext not in ('.jpg','.jpeg') or not data.startswith(b'\xff\xd8\xff') or not data.endswith(b'\xff\xd9'):
-        raise ValueError('图像格式不匹配')
+        require(head.startswith(b'PK\x03\x04'),'不是标准 Office 压缩文档，检查加密状态')
+        office(f,ext)
+    elif ext in TEXT:
+        decoder=codecs.getincrementaldecoder('utf8')()
+        for b in iter(lambda:f.read(MiB),b''):
+            require(b'\0' not in b,'文字文件含空字节');decoder.decode(b)
+        decoder.decode(b'',final=True)
+    elif ext=='.zip':
+        with zipfile.ZipFile(f) as z:
+            for e in archive_entries(z):
+                suffix=Path(e.filename).suffix.lower()
+                require(suffix in DELIVERY-{'.zip'},'ZIP 内存在不支持的文件或嵌套 ZIP')
+                with z.open(e) as child:validate_stream(child,suffix,e.file_size)
+            require(z.testzip() is None,'ZIP 校验失败')
+    elif ext in ('.odt','.ods','.odp','.epub'):
+        with zipfile.ZipFile(f) as z:
+            entries=list(archive_entries(z,MAX_OFFICE))
+            mime={'.odt':'text','.ods':'spreadsheet','.odp':'presentation'}
+            expected='application/epub+zip' if ext=='.epub' else 'application/vnd.oasis.opendocument.'+mime[ext]
+            require(z.read('mimetype').decode().strip()==expected,'文件类型不符')
+            for e in entries:
+                require(not e.filename.lower().startswith(('basic/','scripts/')) and not e.filename.lower().endswith(('.js','.exe','.dll','.vbs','.cmd','.bat')),'拒绝含脚本的电子书或办公包')
+            require(z.testzip() is None,'压缩部件损坏')
+    else:
+        signatures={'.png':head.startswith(b'\x89PNG\r\n\x1a\n') and tail.endswith(b'IEND\xaeB\x60\x82'),
+            '.pdf':head.startswith(b'%PDF-') and b'%%EOF' in tail,
+            '.gif':head.startswith((b'GIF87a',b'GIF89a')),'.bmp':head.startswith(b'BM'),
+            '.flac':head.startswith(b'fLaC'),'.ogg':head.startswith(b'OggS'),
+            '.mp3':head.startswith(b'ID3') or head[:2] in (b'\xff\xfb',b'\xff\xf3',b'\xff\xf2'),
+            '.aac':head.startswith((b'\xff\xf1',b'\xff\xf9'))}
+        for k in ['.jpg','.jpeg']:signatures[k]=head.startswith(b'\xff\xd8\xff') and tail.endswith(b'\xff\xd9')
+        for k in ['.tiff','.tif']:signatures[k]=head.startswith((b'II*\0',b'MM\0*'))
+        for k,magic in [('.webp',b'WEBP'),('.wav',b'WAVE'),('.avi',b'AVI ')]:signatures[k]=head[:4]==b'RIFF' and head[8:12]==magic
+        for k in ['.mp4','.m4a','.mov']:signatures[k]=head[4:8]==b'ftyp'
+        for k in ['.webm','.mkv']:signatures[k]=head.startswith(b'\x1aE\xdf\xa3')
+        require(signatures.get(ext),'文件头或结尾不符合 '+ext)
+    f.seek(0)
+
+def validate_bytes(data,ext):validate_stream(io.BytesIO(data),ext,len(data))
 
 def filehash(p):
     with p.open('rb') as fp:return hashlib.file_digest(fp,'sha256').hexdigest()
@@ -172,36 +278,116 @@ def delivery_lock(root):
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         yield
 
+
+def destination(name,directory=False):
+    import paper
+    parts=name.split('/')
+    for item in parts:paper.component(item)
+    require(len(parts)<=10,'子目录超过8层')
+    label=parts.pop(0) if len(parts)>1 else ''
+    require(label in ('','工作区','桌面'),'只允许桌面或工作区')
+    for alias,folder,deep in paper.roots():
+        if alias!=('' if label=='工作区' else label):continue
+        if alias:require(folder==paper.desktop_path(),'桌面授权路径不符')
+        require(len(parts)==1 or deep,'请先授权包含子目录')
+        parent=paper.validroot(folder)
+        for item in parts[:-1]:
+            parent=parent/item;paper.ordinary(parent,True)
+            require(parent.resolve()==parent,'拒绝重定向目录')
+        target=parent/parts[-1]
+        require(not paper.home.is_relative_to(target),'不能操作程序目录')
+        if directory:paper.ordinary(target,True)
+        return target
+    raise ValueError('目录未授权')
+
+def new_target(name):
+    full=name if name.startswith(('桌面/','工作区/')) else '桌面/'+name
+    p=destination(full)
+    if full.count('/')>1:
+        import paper
+        require((paper.home/'allow-subdelivery').is_file(),'请在授权目录勾选允许向桌面子目录直接交付，或先存桌面再确认移动')
+    require(p.suffix.lower() in DELIVERY and len(p.name)<=200,'不支持的交付格式或文件名超过200字')
+    return full,p
+
+def publish_part(full,target,part,size,sha):
+    import paper
+    require(filehash(part)==sha and part.stat().st_size==size,'总校验失败，请检查源文件并重新传输')
+    with part.open('rb') as fp:validate_stream(fp,target.suffix.lower(),size)
+    stage=part
+    try:
+        if target.parent.stat().st_dev!=part.stat().st_dev:
+            require(shutil.disk_usage(target.parent).free>size+32*MiB,'目标盘空间不足，请腾出文件大小另加32 MiB')
+            with tempfile.NamedTemporaryFile(dir=target.parent,delete=False,suffix='.tmp') as temp:
+                stage=Path(temp.name)
+                with part.open('rb') as fp:shutil.copyfileobj(fp,temp,MiB)
+                temp.flush();os.fsync(temp.fileno())
+            require(filehash(stage)==sha,'跨盘复制校验失败，暂存仍保留')
+        for i in range(1,1001):
+            name=full if i==1 else full.rsplit('/',1)[0]+'/'+target.stem+' ('+str(i)+')'+target.suffix
+            _,dst=new_target(name)
+            require(dst.parent==target.parent,'目标授权已变化')
+            try:
+                if os.name=='nt':stage.rename(dst)
+                else:os.link(stage,dst);stage.unlink()
+            except FileExistsError:
+                paper.ordinary(dst)
+                if dst.stat().st_size==size and filehash(dst)==sha:break
+                continue
+            break
+        else:raise ValueError('同名文件过多')
+        paper.ordinary(dst)
+        require(filehash(dst)==sha,'写入后文件发生变化，请核对')
+        return dict(name=name,status='已校验',bytes=size,sha256=sha,progress=100)
+    finally:
+        if stage!=part:stage.unlink(missing_ok=True)
+
 def deliver(name,sha256,size,offset,chunk_b64):
     import paper
-    target=desktop_file(name,DELIVERY)
-    if not re.fullmatch('[0-9a-f]{64}',sha256) or not 0<=offset<size<=32*MiB or len(chunk_b64)>349528:
-        raise ValueError('检查小写 SHA-256、大小和分块位置')
+    full,target=new_target(name)
+    require(re.fullmatch('[0-9a-f]{64}',sha256) and 0<size<=MAX_FILE and -1<=offset<=size,'检查摘要、偏移和文件大小（上限8 GiB）')
+    require(len(chunk_b64)<=1398104,'单块最多1 MiB')
     block=base64.b64decode(chunk_b64,validate=True)
-    if not 0<len(block)<=262144 or offset+len(block)>size:raise ValueError('无效块长')
+    query=offset==-1 and not block
+    require(query or (offset>=0 and len(block)<=BLOCK and offset+len(block)<=size and (block or offset==size)),'分块长度或位置无效')
     root=paper.home/'incoming-v1'
-    key=hashlib.sha256(f'{name}\n{sha256}\n{size}'.encode()).hexdigest()
+    key=hashlib.sha256(f'{target}\n{sha256}\n{size}'.encode()).hexdigest()
     part=root/(key+'.part')
     with delivery_lock(root):
-        space=count=0
+        total=count=0
         for f in root.glob('*.part'):
             if not re.fullmatch(r'[0-9a-f]{64}\.part',f.name):continue
             paper.ordinary(f)
             if time.time()-f.stat().st_mtime>86400:f.unlink();continue
-            space+=f.stat().st_size;count+=1
+            total+=f.stat().st_size;count+=1
         if os.path.lexists(part):paper.ordinary(part)
         current=part.stat().st_size if part.exists() else 0
-        if offset==0 and current:part.unlink();space-=current;current=0;count-=1
-        if current!=offset:raise ValueError('块位置不符，下一偏移 '+str(current))
-        if space+len(block)>96*MiB or (not current and count>=24):raise ValueError('暂存已满')
-        with part.open('ab' if current else 'xb') as fp:fp.write(block)
-        if offset+len(block)<size:return dict(next_offset=offset+len(block))
-        try:
-            raw=part.read_bytes()
-            if len(raw)!=size or hashlib.sha256(raw).hexdigest()!=sha256:raise ValueError('文件校验失败，未交付')
-            validate_bytes(raw,target.suffix.lower())
-            return publish_bytes(name,raw,DELIVERY)
-        finally:part.unlink(missing_ok=True)
+        if not query:
+            if offset<current:
+                with part.open('rb') as f:
+                    f.seek(offset)
+                    require(f.read(len(block))==block,'重发块与暂存不一致，请核对原件')
+            else:
+                require(offset==current,'分块不连续，请查询续传位置')
+                if block:
+                    require(total+len(block)<=2*MAX_FILE and (current or count<24),'暂存已满，24小时后清理闲置传输')
+                    require(shutil.disk_usage(root).free>=size-current+32*MiB,'暂存盘空间不足')
+                    with part.open('ab' if current else 'xb') as fp:
+                        try:
+                            fp.write(block);fp.flush()
+                            if current+len(block)==size:os.fsync(fp.fileno())
+                        except OSError:fp.truncate(current);raise
+                    current+=len(block)
+        if query and not current and target.is_file():
+            paper.ordinary(target)
+            if target.stat().st_size==size and filehash(target)==sha256:
+                return dict(status='已校验',name=full,sha256=sha256,bytes=size,progress=100)
+        if query or current<size:
+            return dict(next_offset=current,bytes=current,size=size,progress=round(100*current/size,2),remaining=size-current)
+        try:result=publish_part(full,target,part,size,sha256)
+        except (ValueError,zipfile.BadZipFile,ET.XMLSyntaxError,KeyError):
+            part.unlink(missing_ok=True);raise
+        part.unlink(missing_ok=True)
+        return result
 
 # DOCX review views use local ZIP entries only. No field evaluation or external loads.
 def word_lines(source,view):

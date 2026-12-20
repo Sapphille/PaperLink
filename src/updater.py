@@ -3,7 +3,7 @@ import hashlib,json,os,re,sys,subprocess,shutil,time,tempfile,threading,queue
 from pathlib import Path
 from tkinter import messagebox,ttk,filedialog
 BASE=Path(__file__).resolve().parent
-VERSION="6.0.0"
+VERSION="7.0.0"
 LIVE=('paper.py','panel.py','space.py','approval.py','pl3_actions.py','updater.py')
 TEST=('check3.py','probe.py')
 LIMIT=1500000

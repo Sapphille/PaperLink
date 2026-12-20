@@ -340,3 +340,140 @@ async def model(name,items,open_after):
         except OSError:result['warning_log']='结果写入记录失败'
         return result
     finally:approval.busy=False
+
+def manager_plan(action,sources,destination):
+    import space,zipfile,tempfile,shutil
+    require(len(sources)<=100 and len(set(sources))==len(sources),'最多100个不重复来源')
+    def resolve(n):return space.destination(visible(n))
+    def mark(p):
+        paper.ordinary(p)
+        st=p.stat()
+        require(st.st_size<=space.MAX_FILE,'单个文件上限8 GiB')
+        return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,space.filehash(p))
+    deleting=action=='删除'
+    create=action=='新建文件夹'
+    zipping=action=='压缩'
+    unzip=action=='解压'
+    folder=action=='重命名文件夹'
+    require(action in ('新建文件夹','重命名文件夹','复制','移动','重命名','压缩','解压','删除'),'不支持该操作')
+    require((not sources if create else bool(sources) if zipping else len(sources)==1),'请核对来源个数')
+    require(not destination if deleting else bool(destination),'请核对目标')
+    paths=[resolve(n) for n in sources]
+    dest=None if deleting else resolve(destination)
+    if dest:
+        require(not os.path.lexists(dest),'目标已存在，请指定新名称')
+        if create or unzip or folder:
+            require(destination.startswith('桌面/') and any(a=='桌面' and deep for a,_,deep in paper.roots()),'文件夹管理需要桌面含子目录授权')
+            require(len(destination.split('/'))<=9,'该层级无法继续读写子文件')
+            require(dest.suffix.lower() not in ('.lnk','.url','.exe','.cmd','.bat','.scf') and '.{' not in dest.name,'文件夹名称无效')
+    src=paths[0] if paths else None
+    if folder:
+        require(src.parent==dest.parent,'只支持同目录重命名文件夹')
+        paper.ordinary(src,True)
+        require(not any(r==src or r.is_relative_to(src) for _,r,_ in paper.roots()),'目录含其他授权根，不可重命名')
+    if not folder:
+        for p in paths:
+            require(p.suffix.lower() in paper.readable,'不支持操作该文件类型')
+            paper.ordinary(p)
+    if action in ('移动','复制','重命名'):
+        require(src.suffix.lower()==dest.suffix.lower(),'不能更改文件类型')
+        if action=='重命名':require(src.parent==dest.parent,'重命名请使用相同上级目录')
+    if unzip:require(src.suffix.lower()=='.zip','只解压 ZIP')
+    if zipping:
+        require(dest.suffix.lower()=='.zip' and len({p.name.casefold() for p in paths})==len(paths),'请使用 ZIP 后缀，来源不能同名')
+        require(all(p.suffix.lower() in space.DELIVERY-{'.zip'} for p in paths),'压缩仅限支持的交付格式，不嵌套压缩包')
+        require(sum(p.stat().st_size for p in paths)<=space.MAX_ZIP,'压缩输入合计不能超过2 GiB')
+    def tree_stamp():
+        paper.ordinary(src,True)
+        items=[]
+        def walk(d):
+            for p in d.iterdir():
+                paper.component(p.name)
+                require(len(items)<5000 and len(p.relative_to(src).parts)<=8,'目录过大或过深')
+                if p.is_dir():
+                    paper.ordinary(p,True);items.append((str(p),p.stat().st_ino));walk(p)
+                else:
+                    require(p.suffix.lower() in paper.readable,'目录含非文档文件，停止重命名')
+                    items.append((str(p),mark(p)))
+        walk(src)
+        return (src.stat().st_ino,sorted(items))
+    def snapshot():
+        require([resolve(n) for n in sources]==paths,'来源授权已变化')
+        return tree_stamp() if folder else [mark(p) for p in paths]
+    before=snapshot()
+    def check_dest():
+        if dest:require(resolve(destination)==dest and not os.path.lexists(dest),'目标已存在或授权变化')
+    def validate_file(p,ext):
+        with p.open('rb') as fp:space.validate_stream(fp,ext,p.stat().st_size)
+    if unzip:validate_file(src,'.zip')
+    msg='PaperLink · '+action+'\n'+'\n'.join(map(str,paths))
+    if dest:msg+='\n目标  '+str(dest)+'\n不会覆盖已有文件。'
+    if folder:msg+=f'\n同时更改目录下 {len(before[1])} 项的路径，原快捷方式可能失效。'
+    if deleting:msg+='\n请求移入回收站。系统如另行提示永久删除，请取消。'
+    if action=='移动':msg+='\n复制并校验后把原件移入回收站。'
+    def perform():
+        require(snapshot()==before,'来源或授权变化，未执行')
+        check_dest()
+        if create:dest.mkdir()
+        elif deleting:recycle(src)
+        elif folder or action=='重命名':
+            src.rename(dest)
+        elif unzip:
+            with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+                stage=Path(temp)/'files';stage.mkdir()
+                with zipfile.ZipFile(src) as z:
+                    for member in space.archive_entries(z):
+                        names=member.filename.split('/')
+                        require(len(destination.split('/'))+len(names)<=10,'解压后超过授权深度')
+                        out=stage.joinpath(*names)
+                        out.parent.mkdir(parents=True,exist_ok=True)
+                        require(out.suffix.lower() in space.DELIVERY-{'.zip'},'包含不支持解压的文件')
+                        with z.open(member) as inp,out.open('xb') as fp:shutil.copyfileobj(inp,fp,space.MiB)
+                        validate_file(out,out.suffix.lower())
+                require(snapshot()==before,'压缩包在处理中被更改')
+                check_dest();stage.rename(dest)
+        else:
+            with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+                stage=Path(temp)/'copy.tmp'
+                if zipping:
+                    with zipfile.ZipFile(stage,'x',compression=zipfile.ZIP_DEFLATED) as z:
+                        for p in paths:z.write(p,p.name)
+                    validate_file(stage,'.zip')
+                else:
+                    with src.open('rb') as inp,stage.open('xb') as fp:
+                        shutil.copyfileobj(inp,fp,space.MiB);fp.flush();os.fsync(fp.fileno())
+                    require(space.filehash(stage)==before[0][-1],'复制校验失败')
+                require(snapshot()==before,'来源在复制期间变化，未发布')
+                check_dest();stage.rename(dest)
+            if action=='移动':
+                require(resolve(destination)==dest and snapshot()==before and mark(dest)[-1]==before[0][-1],'原件或副本变化，已保留原件')
+                recycle(src)
+        return '已完成'+action+' '+(destination or sources[0])
+    def commit():
+        if os.name!='nt' or action not in ('移动','删除'):return perform()
+        import pythoncom
+        pythoncom.CoInitialize()
+        try:return perform()
+        finally:pythoncom.CoUninitialize()
+    return msg,commit
+
+async def manage(action,sources,destination):
+    import approval as a,asyncio
+    require(not a.busy,'另有一项操作等待确认')
+    a.busy=True
+    try:
+        msg,commit=await asyncio.to_thread(manager_plan,action,sources,destination)
+        log,deadline=a.start(action,'、'.join(sources)+' → '+destination,'电脑弹窗')
+        try:ok=await asyncio.wait_for(a.popup(msg),a.TTL)
+        except BaseException:
+            log('未完成确认');raise
+        if not ok or time.monotonic()>=deadline:
+            log('未批准');return '未执行，请勿自动重试'
+        log('已确认，重新核对文件')
+        try:result=await asyncio.to_thread(commit)
+        except Exception:
+            log('未完成，请核对原件及目标');raise
+        try:log(result)
+        except OSError:result+='，记录写入失败'
+        return result
+    finally:a.busy=False

@@ -100,7 +100,7 @@ def login(enabled):
     shortcut.Arguments='"'+str(base/'panel.py')+'" --background'
     shortcut.WorkingDirectory=str(base)
     shortcut.Save()
-root=Tk(); root.title('PaperLink 6.0   ·   本地控制台')
+root=Tk(); root.title('PaperLink 7.0   ·   本地控制台')
 root.option_add('*Font',('Microsoft YaHei UI',10))
 def error(t,v,b): messagebox.showerror('未完成',str(v) if isinstance(v,ValueError) else f'{t.__name__}，请确认程序目录和权限后重试')
 root.report_callback_exception=error
@@ -159,7 +159,7 @@ label(p,'关闭控制台不会停止后台。无需同时运行旧启动器。')
 p=page('  授权目录  ')
 workspace=paper.validroot(next(paper.roots())[1])
 label(p,'工作区（读、另存新稿）  '+str(workspace))
-label(p,'已授权的真实桌面最外层也可新建文档。其余额外目录仅可读。其支持的文件名和所请求的内容可发送到 ChatGPT。请避免包含隐私资料的目录。')
+label(p,'桌面顶层可新建文件，修改、删除和整理须逐项确认。其他额外目录只读。授权范围内文件名及所请求的内容可发送至聊天。')
 import tkinter as tk
 listing=tk.Listbox(p,width=56,height=6)
 listing.pack(fill='x')
@@ -175,10 +175,12 @@ def change(add=None):
         alias='桌面' if folder==desktop else folder.name
         paper.component(alias)
         while any(a==alias for a,path,d in items):alias+='2'
-        if not messagebox.askyesno('新增授权',('允许在桌面最外层新建文档。' if folder==desktop else '只读。')+f'{folder}\n范围：'+('最多向下 8 层' if deep.get() else '仅当前层')+'。允许 ChatGPT 列出及读取 Word、文本、Markdown、Excel、PDF，包含其中可能存在的私人信息。继续吗？'):return
+        if not messagebox.askyesno('新增授权',('允许在桌面最外层新建文档。' if folder==desktop else '只读。')+f'{folder}\n范围：'+('最多向下 8 层' if deep.get() else '仅当前层')+'。可列出文档、图片、音视频及压缩包等文件名，读取内容。完整原件传输另行确认。继续吗？'):return
         items.append([alias,str(folder),deep.get()])
     else:
         if not listing.curselection():return
+        if items[listing.curselection()[0]][0]=='桌面':
+            subdelivery.set(False);toggle_subdelivery()
         items.pop(listing.curselection()[0])
     atomic(base/'readers.json',json.dumps(items).encode());render()
 def select():
@@ -187,6 +189,14 @@ def select():
 deep=BooleanVar()
 check(p,'新添加的目录包含子目录（最多 8 层）',deep)
 r=row(p);button(r,'添加我的桌面',lambda:change(desktop));button(r,'选择其他文件夹',select);button(r,'移除选中授权',change)
+submarker=base/'allow-subdelivery'
+subdelivery=BooleanVar(value=submarker.is_file())
+def toggle_subdelivery():
+    try:
+        if subdelivery.get():submarker.touch()
+        else:submarker.unlink(missing_ok=True)
+    finally:subdelivery.set(submarker.is_file())
+ttk.Checkbutton(p,text='允许向已授权的桌面子目录直接交付新文件（不覆盖）',variable=subdelivery,command=toggle_subdelivery).pack(anchor='w',pady=4)
 label(p,'目录更改立即保存。移除不会删除文件，也无法撤回此前已返回的内容。')
 render()
 import pl3_actions
@@ -218,4 +228,11 @@ btn(p,'打开 Windows 存储设置',lambda:os.startfile('ms-settings:storagesens
 label(p,'在系统的“临时文件”页面核对勾选项目后再清理。注意下载和回收站。')
 import updater
 updater.build(page('  更新  '),root,acquire)
+def bring_forward():
+    root.deiconify()
+    root.lift()
+    root.attributes('-topmost',True)
+    root.after(1200,lambda:root.attributes('-topmost',False))
+    root.focus_force()
+root.after(150,bring_forward)
 refresh();root.mainloop()
