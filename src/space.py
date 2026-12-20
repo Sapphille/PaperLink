@@ -202,3 +202,109 @@ def deliver(name,sha256,size,offset,chunk_b64):
             validate_bytes(raw,target.suffix.lower())
             return publish_bytes(name,raw,DELIVERY)
         finally:part.unlink(missing_ok=True)
+
+# DOCX review views use local ZIP entries only. No field evaluation or external loads.
+def word_lines(source,view):
+    import json
+    from lxml import etree as ET
+    import re
+    def key(el):return el.tag.rsplit('}',1)[-1] if isinstance(el.tag,str) else ''
+    def attrs(el):return {k.rsplit('}',1)[-1]:v for k,v in el.attrib.items()}
+    def parse(part):
+        b=z.read(part)
+        if len(b)>32*1024**2:raise ValueError('文档部件过大')
+        root=ET.fromstring(b,parser=ET.XMLParser(resolve_entities=False,no_network=True,load_dtd=False))
+        if root.getroottree().docinfo.doctype:raise ValueError('不支持外部文档类型')
+        return root
+    def chars(el):
+        k=key(el)
+        if k in ('t','delText','delInstrText'):return el.text or ''
+        return {'tab':'\t','br':'\n','cr':'\n'}.get(k,'')
+    def body(el):
+        return ''.join('\n' if key(e)=='p' else chars(e) for e in el.iter()).strip('\n')
+    def emit(**row):return json.dumps(row,ensure_ascii=False)
+    with zipfile.ZipFile(source) as z:
+        names=z.namelist()
+        if len(names)>4096 or len(set(names))!=len(names) or sum(e.file_size for e in z.infolist())>96*1024**2:
+            raise ValueError('文档部件重复或过大')
+        parts=['word/document.xml']+[n for n in names if re.fullmatch(r'word/(?:header\d*|footer\d*|footnotes|endnotes)\.xml',n)]
+        if view=='批注':
+            anchors={};replies={};ids={};comments=[]
+            for n in names:
+                if re.fullmatch(r'word/comments\d*\.xml',n):
+                    for c in parse(n):
+                        if key(c)!='comment':continue
+                        a=attrs(c);cid=a.get('id','')
+                        para=[attrs(p).get('paraId') for p in c.iter() if key(p)=='p']
+                        for i in para:
+                            if i:ids[i]=cid
+                        comments.append((cid,a,para,body(c)))
+                elif n=='word/commentsExtended.xml':
+                    for e in parse(n):
+                        a=attrs(e)
+                        if 'paraId' in a:replies[a['paraId']]=a
+            if not comments:
+                yield '未发现可解析的标准 Word 批注。';return
+            for n in parts:
+                buf=[];pos=pn=0;starts={}
+                for e in parse(n).iter():
+                    k=key(e)
+                    if k=='p':pn+=1;buf.append('\n');pos+=1
+                    if k in ('commentRangeStart','commentRangeEnd','commentReference'):
+                        cid=attrs(e).get('id','')
+                        if k=='commentRangeStart':starts[cid]=(pos,pn)
+                        elif k=='commentRangeEnd' and cid in starts:
+                            start,num=starts.pop(cid)
+                            anchors[cid]=(n,num,pn,start,pos,buf)
+                        elif k=='commentReference':anchors.setdefault(cid,(n,pn,pn,pos,pos,buf))
+                    t=chars(e)
+                    if t:buf.append(t);pos+=len(t)
+                buf[:]=[''.join(buf)]
+            for cid,a,para,text in comments:
+                extra=next((replies[i] for i in reversed(para) if i in replies),{})
+                parent=ids.get(extra.get('paraIdParent'))
+                loc=anchors.get(cid) or anchors.get(parent)
+                ref=None
+                if loc:
+                    n,first,last,start,end,buf=loc
+                    ref=dict(part=n,paragraph=[first,last],quote=buf[0][start:min(end,start+3000)],truncated=end-start>3000,
+                             before=buf[0][max(0,start-45):start],after=buf[0][end:end+45])
+                yield emit(id=cid,author=a.get('author'),date=a.get('date'),reply_to=parent,done=extra.get('done'),anchor=ref,comment=text)
+            return
+        if view=='格式':
+            for n in ('word/styles.xml','word/numbering.xml'):
+                if n in names:
+                    for e in parse(n):
+                        yield emit(part=n,xml=ET.tostring(e,encoding='unicode',with_tail=False))
+        for n in parts:
+            pn=0
+            for e in parse(n).iter():
+                k=key(e)
+                if k=='p':pn+=1
+                if view=='修订' and (k in ('ins','del','moveFrom','moveTo') or k.endswith('PrChange')):
+                    yield emit(part=n,paragraph=pn,change=k,info=attrs(e),text=body(e))
+                if view=='附文' and (k in ('footnote','endnote','txbxContent','oMath') or k=='p' and n.startswith(('word/header','word/footer'))):
+                    if attrs(e).get('type') in ('separator','continuationSeparator'):continue
+                    yield emit(part=n,paragraph=pn,kind=k,id=attrs(e).get('id'),text=body(e))
+                if view=='格式' and k in ('p','sectPr','tblPr','tcPr','trPr'):
+                    yield emit(part=n,paragraph=pn,xml=ET.tostring(e,encoding='unicode',with_tail=False))
+
+def slides(p):
+    import posixpath
+    from lxml import etree as ET
+    with zipfile.ZipFile(p) as z:
+        def parse(n):
+            root=ET.fromstring(z.read(n),parser=ET.XMLParser(resolve_entities=False,no_network=True,load_dtd=False))
+            if root.getroottree().docinfo.doctype:raise ValueError('不支持外部文档类型')
+            return root
+        links={e.get('Id'):posixpath.normpath(posixpath.join('ppt',e.get('Target',''))).lstrip('/')
+               for e in parse('ppt/_rels/presentation.xml.rels')
+               if e.get('Type','').endswith('/slide') and e.get('TargetMode')!='External'}
+        for i,item in enumerate(parse('ppt/presentation.xml').findall('./{*}sldIdLst/{*}sldId'),1):
+            n=links[next(v for k,v in item.attrib.items() if k.endswith('}id'))]
+            if not n.startswith('ppt/slides/'):raise ValueError('幻灯片路径无效')
+            root=parse(n)
+            yield f'【第{i}张】'+('（隐藏）' if root.get('show') in ('false','0') else '')
+            for para in root.iterfind('.//{*}p'):
+                yield ''.join(t.text or '' for t in para.iterfind('.//{*}t'))
+            if root.find('.//{*}pic') is not None:yield '【含图片，查看画面请读取原件】'

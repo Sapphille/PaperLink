@@ -357,4 +357,59 @@ class Checks(unittest.TestCase):
             asyncio.run(paper.request_action('删除',self.key,None,'电脑'))
             self.assertEqual([x.args[0] for x in notify.call_args_list],['read','done','read','error','cancel'])
             ops.recycle.assert_not_called()
+    def test_original(self):
+        import approval as a,asyncio,base64
+        from unittest.mock import AsyncMock
+        raw=os.urandom(70000)
+        p=self.d/'材料.pdf';p.write_bytes(raw)
+        def get(cursor='',name='桌面/材料.pdf'):return asyncio.run(paper.read_original(name,cursor))
+        with patch.object(a,'popup',AsyncMock(return_value=False)):
+            self.assertRaises(ValueError,get)
+        with patch.object(a,'popup',AsyncMock(return_value=True)) as ask,patch.object(a,'seal_cursor',lambda r:json.dumps(r)),patch.object(a,'unseal_cursor',json.loads):
+            first=get();token=first['next_cursor']
+            last=get(token)
+            self.assertFalse(last['next_cursor'])
+            self.assertEqual(last['offset'],49152)
+            self.assertEqual(base64.b64decode(first['chunk_b64'])+base64.b64decode(last['chunk_b64']),raw)
+            self.assertEqual(last['sha256'],a.digest(raw))
+            self.assertRaises(ValueError,get,token,self.key)
+            expired=json.loads(token);expired[-1]=0
+            self.assertRaises(ValueError,get,json.dumps(expired))
+            p.write_bytes(b'changed')
+            self.assertRaises(ValueError,get,token)
+            self.readers.write_text('[]')
+            self.assertRaises(ValueError,get,token)
+            ask.assert_awaited_once()
+    def test_original_cursor(self):
+        import approval as a
+        if os.name=='nt':
+            row=['file','sha',49152,10000]
+            self.assertEqual(a.unseal_cursor(a.seal_cursor(row)),row)
+    def test_extra_read_only(self):
+        for ext in ['png','jpg','pptx','csv','webp','doc','xls','epub']:
+            n='例子.'+ext
+            (self.d/n).write_bytes(b'data')
+            key='桌面/'+n
+            self.assertIn(key,paper.list_drafts()['names'])
+            self.assertRaises(ValueError,paper.checked,key,True)
+            self.assertRaises(ValueError,ops.source,key)
+        self.assertRaises(ValueError,paper.checked,'桌面/test.exe')
+    def test_word_review(self):
+        import zipfile
+        p=self.d/'例子.docx'
+        with zipfile.ZipFile(p,'w') as z:
+            def put(n,xml):
+                z.writestr('word/'+n+'.xml','<w:root xmlns:w="urn:w">'+xml+'</w:root>')
+            put('document','<w:p><w:commentRangeStart w:id="1"/><w:t>甲</w:t></w:p><w:p><w:t>乙</w:t><w:commentRangeEnd w:id="1"/><w:del w:author="A"><w:delText>删</w:delText></w:del></w:p>')
+            put('comments','<w:comment w:id="1" w:author="A"><w:p w:paraId="aa"><w:t>核对</w:t></w:p></w:comment><w:comment w:id="2"><w:p w:paraId="bb"><w:t>已查</w:t></w:p></w:comment>')
+            put('commentsExtended','<w:commentEx w:paraId="bb" w:paraIdParent="aa"/>')
+            put('footnotes','<w:footnote w:id="1"><w:p><w:t>注释</w:t></w:p></w:footnote>')
+        def read(view):return paper.read_draft('桌面/例子.docx',word_view=view)['text']
+        one,two=map(json.loads,read('批注').splitlines())
+        self.assertEqual(one['anchor']['quote'],'甲\n乙')
+        self.assertEqual(two['reply_to'],'1')
+        self.assertEqual(two['anchor'],one['anchor'])
+        self.assertIn('删',read('修订'))
+        self.assertIn('注释',read('附文'))
+        self.assertIn('commentRangeStart',read('格式'))
 if __name__=='__main__':unittest.main()

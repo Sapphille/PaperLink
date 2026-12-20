@@ -29,6 +29,7 @@ def consent(title,body):
 def source(name):
     visible(name)
     p=paper.checked(name)
+    require(p.suffix.lower() in paper.exts,'新增格式仅限读取')
     require('/' not in name or (name.startswith('桌面/') and p.is_relative_to(paper.desktop_path())),'仅允许工作区或已授权桌面文件')
     visible(str(p))
     return p

@@ -191,7 +191,7 @@ from tkinter import ttk
 import json
 msg,path=json.load(sys.stdin.buffer)
 w=tk.Tk()
-w.title('PaperLink 5.2  ·  单次确认')
+w.title('PaperLink 6.0  ·  单次确认')
 w.attributes('-topmost',True)
 frame=ttk.Frame(w,padding=20);frame.pack(fill='both',expand=True)
 pic=avatar(w,path,48)
@@ -330,6 +330,7 @@ def prepare_open(kind,target):
             return paper.checked(('桌面/' if kind=='桌面' else '')+'location.txt',True).parent,None
         ops.require(kind in ('文档','所在文件夹'),'未知请求')
         p=paper.checked(target)
+        ops.require(p.suffix.lower() in paper.exts,"新增格式仅限读取")
         if kind=='文档':return p,ops.fingerprint(p)
         return p.parent,None
     before=locate()
@@ -635,3 +636,50 @@ async def replace_document(target,target_sha256,mode,source,source_sha256,new_te
     body+='\n\n新稿预览\n'+(text if len(text)<=1200 else text[:700]+'\n……中间省略……\n'+text[-450:])
     if mode=='预览':return dict(status='仅预览，未覆盖',target=target,preview=body,**stats)
     return await reviewed(target,p,stamp,raw,result,mode,body,verify)
+
+
+# Per-file consent for a bounded, read-only transfer across stdio sessions.
+def seal_cursor(row):
+    import base64,win32crypt
+    blob=win32crypt.CryptProtectData(json.dumps(row).encode(),'PaperLink read',b'PaperLink/read/v1',None,None,1)
+    return base64.urlsafe_b64encode(blob).decode()
+
+def unseal_cursor(token):
+    import base64,win32crypt
+    require(0<len(token)<4096,'续读凭证长度无效')
+    try:
+        b=base64.b64decode(token,altchars=b'-_',validate=True)
+        return json.loads(win32crypt.CryptUnprotectData(b,b'PaperLink/read/v1',None,None,1)[1])
+    except Exception:raise ValueError('续读凭证无效') from None
+
+async def read_original(name,cursor):
+    import base64
+    global busy
+    p=paper.checked(name)
+    require(0<p.stat().st_size<=64*1024**2,'仅接受非空且不超过 64 MiB 的文件')
+    binding=digest(json.dumps([str(p),name]).encode())
+    if cursor:
+        identity,sha,offset,expiry=unseal_cursor(cursor)
+        require(identity==binding and time.time()<expiry,'文件不符或传输已过期')
+    else:
+        require(not busy,'请先处理上一项确认')
+        busy=True
+        try:
+            sha=digest(p.read_bytes())
+            log,end=start('传输完整原件',name,'电脑弹窗')
+            message=f'PaperLink · 发送完整文件到当前聊天处理环境\n{p}\n{p.stat().st_size:,} 字节\n含图片、隐藏内容、删除修订、批注、元数据及嵌入附件等。\n只允许此版本分块读取，有效期最多 30 分钟。不会改动原件。'
+            try:ok=await asyncio.wait_for(popup(message),TTL)
+            except Exception:
+                log('未完成确认');raise
+            if not ok or time.monotonic()>=end:
+                log('未批准');raise ValueError('未批准，未传输，请勿自动重试')
+            log('同意本次传输')
+            expiry=time.time()+1800;offset=0
+        finally:busy=False
+    require(paper.checked(name)==p and p.stat().st_size<=64*1024**2,'授权或文件已变化')
+    with p.open('rb') as f:data=f.read(64*1024**2+1)
+    require(0<=offset<len(data)<=64*1024**2 and digest(data)==sha and paper.checked(name)==p,'文件或授权变化，请停止传输')
+    block=data[offset:offset+49152]
+    end=offset+len(block)
+    token=seal_cursor([binding,sha,end,expiry]) if end<len(data) else ''
+    return dict(size=len(data),sha256=sha,offset=offset,chunk_b64=base64.b64encode(block).decode(),next_cursor=token)
