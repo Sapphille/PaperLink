@@ -3,6 +3,38 @@ from unittest.mock import patch,Mock
 from pathlib import Path
 import paper,pl3_actions as ops
 class Checks(unittest.TestCase):
+    def test_xmind(self):
+        import asyncio,approval,io,zipfile
+        name='桌面/课堂.xmind'
+        paper.save_new_draft(name,'中心\n\t同名\n\t\t子主题\n\t同名')
+        p=self.d/'课堂.xmind'
+        with zipfile.ZipFile(p,'a') as z:z.writestr('resources/image.png',b'fixture')
+        self.assertEqual(paper.find_documents(extension='.xmind')['total'],1)
+        self.assertEqual(paper.file_check(name)['topics'],4)
+        r=paper.read_draft(name)
+        self.assertEqual([json.loads(x)['level'] for x in r['text'].splitlines()],[-1,0,1,2,1])
+        raw=p.read_bytes()
+        with self.assertRaises(ValueError):approval.prepare_change(raw,'.xmind',[('同名','新')])
+        edit=paper.Edit(old='同名',new='新',occurrence=2)
+        asyncio.run(paper.edit_document(name,r['sha256'],[edit]))
+        self.assertEqual(raw,p.read_bytes())
+        changed=approval.prepare_change(raw,'.xmind',[('同名','新')],[2])
+        with zipfile.ZipFile(io.BytesIO(changed)) as z:
+            self.assertEqual(z.read('resources/image.png'),b'fixture')
+            self.assertEqual([t['title'] for t in json.loads(z.read('content.json'))[0]['rootTopic']['children']['attached']],['同名','新'])
+        with self.assertRaises(ValueError):paper.save_new_draft('bad.xmind','A\n\t\tB')
+
+    def test_xmind_legacy(self):
+        import approval,zipfile
+        p=self.w/'legacy.xmind'
+        with zipfile.ZipFile(p,'w') as z:
+            z.writestr('content.xml','<xmap-content xmlns="urn:example"><sheet><topic><title>中心</title><notes><plain>备注</plain></notes></topic></sheet></xmap-content>'.encode())
+        self.assertIn('备注',paper.read_draft(p.name)['text'])
+        self.assertFalse(paper.file_check(p.name)['edit_format'])
+        with self.assertRaises(ValueError):approval.prepare_change(p.read_bytes(),'.xmind',[('中心','中心二')])
+        with zipfile.ZipFile(p,'a') as z:z.writestr('../escape','bad')
+        with self.assertRaises(ValueError):paper.read_draft(p.name)
+
     def setUp(self):
         tmp=tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
         self.addCleanup(tmp.cleanup)
@@ -207,6 +239,13 @@ class Checks(unittest.TestCase):
             self.assertRaises(ValueError,a.recover,r['backup_id'],self.dfile,b'wrong')
             asyncio.run(a.edit(self.key,r['sha256'],[],'还原',r['backup_id']))
             self.assertEqual(self.dfile.read_bytes(),b'original')
+            name='桌面/课程.xmind'
+            paper.save_new_draft(name,'课程\n\t阅读')
+            original=(self.d/'课程.xmind').read_bytes()
+            r=asyncio.run(a.edit(name,a.digest(original),[('阅读','写作')],'写回',''))
+            self.assertIn('写作',paper.read_draft(name)['text'])
+            asyncio.run(a.edit(name,r['sha256'],[],'还原',r['backup_id']))
+            self.assertEqual(original,(self.d/'课程.xmind').read_bytes())
     def test_docx_multi(self):
         import approval as a,io
         from docx import Document

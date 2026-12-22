@@ -494,3 +494,112 @@ def slides(p):
             for para in root.iterfind('.//{*}p'):
                 yield ''.join(t.text or '' for t in para.iterfind('.//{*}t'))
             if root.find('.//{*}pic') is not None:yield '【含图片，查看画面请读取原件】'
+
+# XMind archives stay local. Never extract members or follow links.
+def map_content(z):
+    import json
+    parts={e.filename:e for e in archive_entries(z,96*MiB)}
+    key='content.json' if 'content.json' in parts else 'content.xml'
+    require(key in parts and parts[key].file_size<=12*MiB,'缺少导图正文或正文超过 12 MiB')
+    data=z.read(key)
+    if key=='content.xml':
+        root=xml_root(data)
+        require(ET.QName(root).localname=='xmap-content','旧版导图结构异常')
+        return root
+    def unique(pairs):
+        obj=dict(pairs)
+        require(len(obj)==len(pairs),'导图含重复字段')
+        return obj
+    sheets=json.loads(data.decode('utf-8-sig'),object_pairs_hook=unique)
+    require(isinstance(sheets,list) and sheets,'缺少画布')
+    return sheets
+
+def map_rows(sheets):
+    legacy=not isinstance(sheets,list)
+    def title(node):
+        value=node.findtext('{*}title','') if legacy else node.get('title','')
+        require(isinstance(value,str),'标题格式异常')
+        return value
+    def visit(node,depth,kind):
+        require(depth<=96 and (legacy or isinstance(node,dict)),'主题结构异常或层级过深')
+        if legacy:
+            note=node.findtext('{*}notes/{*}plain','')
+            groups=((g.get('type','attached'),g.findall('{*}topic')) for g in node.findall('{*}children/{*}topics'))
+        else:
+            note=((node.get('notes') or {}).get('plain') or {}).get('content','')
+            groups=(node.get('children') or {}).items()
+        yield depth,kind,title(node),note,node
+        for category,topics in groups:
+            require(isinstance(topics,list),'子主题格式异常')
+            for child in topics:
+                yield from visit(child,depth+1,category)
+    for sheet in sheets.findall('{*}sheet') if legacy else sheets:
+        yield -1,'sheet',title(sheet),'',None
+        root=sheet.find('{*}topic') if legacy else sheet.get('rootTopic')
+        require(root is not None,'画布缺少中心主题')
+        yield from visit(root,0,'root')
+
+def map_lines(path):
+    import json
+    with zipfile.ZipFile(path) as z:
+        rows=map_rows(map_content(z))
+        for level,kind,title,note,_ in rows:
+            row=dict(level=level,type=kind,title=title)
+            if note:row['note']=note
+            yield json.dumps(row,ensure_ascii=False)
+
+def map_bytes(text):
+    import json,uuid
+    def item(kind,title):
+        return dict(id=uuid.uuid4().hex,**{'class':kind},title=title)
+    sheet=item('sheet','画布 1')
+    stack=[]
+    for n,line in enumerate(text.splitlines(),1):
+        if not line.strip():continue
+        depth=len(line)-len(line.lstrip('\t'))
+        require(depth<=min(96,len(stack)) and (depth or not stack)
+                and not line[depth].isspace() and n<=30000,
+                f'第 {n} 行需用制表符逐级缩进，只能有一个中心主题，最多三万行')
+        topic=item('topic',line[depth:].rstrip())
+        if depth:
+            stack[depth-1].setdefault('children',{'attached':[]})['attached'].append(topic)
+        else:
+            sheet['rootTopic']=topic
+            topic['structureClass']='org.xmind.ui.map.unbalanced'
+        stack[depth:]=[topic]
+    require(stack,'中心主题为空')
+    files={'content.json':[sheet],'metadata.json':{'creator':{'name':'PaperLink','version':'7.1'},'activeSheetId':sheet['id']}}
+    files['manifest.json']={'file-entries':{k:{} for k in files}}
+    out=io.BytesIO()
+    with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
+        for name,obj in files.items():z.writestr(name,json.dumps(obj,ensure_ascii=False).encode())
+    return out.getvalue()
+
+def map_change(raw,changes,indices):
+    import json
+    out=io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        sheets=map_content(z)
+        require(isinstance(sheets,list),'旧版 XML 导图仅支持读取')
+        require(not any('signature' in k.lower() or 'encryption' in k.lower() for k in z.namelist()),'不改动签名或加密导图')
+        wanted={a:[] for a,b in changes}
+        for _,_,title,_,node in map_rows(sheets):
+            if node is not None and title in wanted:wanted[title].append(node)
+        used=set()
+        for (old,new),num in zip(changes,indices or [0]*len(changes),strict=True):
+            matches=wanted[old]
+            require(new.strip() and (0<num<=len(matches) or num==0 and len(matches)==1),'标题为空、未找到或重名，请核对完整标题及次序')
+            node=matches[(num or 1)-1]
+            require(id(node) not in used and not any(k in node for k in ('titleAttributed','richTitle','attributedTitle')),'同一主题重复修改或含富文本标题')
+            used.add(id(node))
+            node['title']=new
+        data=json.dumps(sheets,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
+        with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as dest:
+            for entry in z.infolist():
+                dest.writestr(entry.filename,data if entry.filename=='content.json' else z.read(entry))
+        out.seek(0)
+        with zipfile.ZipFile(out) as check:
+            require(map_content(check)==sheets and check.namelist()==z.namelist(),'导图复核失败')
+            for key in z.namelist():
+                if key!='content.json':require(check.read(key)==z.read(key),'附件复核失败')
+    return out.getvalue()

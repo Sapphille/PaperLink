@@ -29,8 +29,8 @@ async def test():
                 out=await s.call_tool(tool,kwargs)
                 assert bool(out.isError)==error,(tool,str(out.content)[:240])
                 if not error and tool!='save_new_draft': return json.loads(out.content[0].text)
-            assert (await call('file_check'))['version']=='7.0'
-            assert (await call('confirmation_status'))['version']=='7.0'
+            assert (await call('file_check'))['version']=='7.1'
+            assert (await call('confirmation_status'))['version']=='7.1'
             assert (await call('find_documents',keyword='a.txt'))['total']==1
             import base64,hashlib
             blob=('排版不变'*6000).encode()
@@ -70,6 +70,11 @@ async def test():
             assert preview['count']==1 and (w/'a.md').read_text(encoding='utf8')=='春天来了'
             whole=await call('replace_document',target='a.md',target_sha256=key,new_text='完整新稿')
             assert whole['new_chars']==4 and (w/'a.md').read_text(encoding='utf8')=='春天来了'
+            await call('save_new_draft',name='map.xmind',text='课程\n\t阅读')
+            assert (await call('find_documents',extension='xmind'))['total']==1
+            result=await call('read_draft',name='map.xmind')
+            assert '阅读' in result['text']
+            assert (await call('edit_document',name='map.xmind',sha256=result['sha256'],edits=[dict(old='阅读',new='写作')]))['count']==1
         import mcp.types as types,re
         replies=['accept','decline','wrong','cancel']
         async def confirm(ctx,params):

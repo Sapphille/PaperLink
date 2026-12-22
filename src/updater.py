@@ -3,7 +3,7 @@ import hashlib,json,os,re,sys,subprocess,shutil,time,tempfile,threading,queue
 from pathlib import Path
 from tkinter import messagebox,ttk,filedialog
 BASE=Path(__file__).resolve().parent
-VERSION="7.0.0"
+VERSION="7.1.0"
 LIVE=('paper.py','panel.py','space.py','approval.py','pl3_actions.py','updater.py')
 TEST=('check3.py','probe.py')
 LIMIT=1500000
@@ -19,7 +19,7 @@ def download(name,limit):
         def redirect_request(self,*a,**kw):raise ValueError('更新地址重定向，已停止')
     require(SOURCE and re.fullmatch(r'latest\.json|[0-9a-f]{64}\.plupdate',name),'更新来源未启用')
     uri=SOURCE+name
-    for proxies in ({'https':'http://127.0.0.1:10808'},{}):
+    for proxies in ({'https':'http://127.1.0.1:10808'},{}):
         try:
             with net.build_opener(net.ProxyHandler(proxies),Direct()).open(uri,timeout=15) as response:
                 require(response.geturl()==uri and response.status==200,'更新来源不匹配')

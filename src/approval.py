@@ -191,7 +191,7 @@ from tkinter import ttk
 import json
 msg,path=json.load(sys.stdin.buffer)
 w=tk.Tk()
-w.title('PaperLink 7.0  ·  单次确认')
+w.title('PaperLink 7.1  ·  单次确认')
 w.attributes('-topmost',True)
 frame=ttk.Frame(w,padding=20);frame.pack(fill='both',expand=True)
 pic=avatar(w,path,48)
@@ -408,7 +408,7 @@ def lock_reason(p,f):
 def snapshot(name):
     import space
     p=paper.checked(name)
-    require(space.destination(name)==p and p.suffix.lower() in space.DELIVERY,'不支持写回的格式或目录')
+    require(space.destination(name)==p and p.suffix.lower() in space.DELIVERY|{'.xmind'},'不支持写回的格式或目录')
     require(p.stat().st_size<=32*2**20,'超过 32 MiB')
     require(not getattr(p.lstat(),'st_file_attributes',0)&0x4001,'只读或加密文件')
     if p.suffix.lower() in space.OFFICE:
@@ -553,6 +553,9 @@ def prepare_change(raw,suffix,changes,indices=None):
     require(1<=len(changes)<=80 and sum(len(a)+len(b) for a,b in changes)<=40000,'每次 1 至 80 处，修改前后合计最多 4 万字符')
     for a,b in changes:
         require(a.strip() and a!=b and not re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\u202a-\u202e\u2066-\u2069]',a+b),'原文不能为空、相同或含特殊控制字符')
+    if suffix=='.xmind':
+        import space
+        return space.map_change(raw,changes,indices)
     if suffix=='.docx':return word_change(raw,changes,indices)
     require(suffix in ('.txt','.md') and not any(indices or []),'仅 Word 支持指定出现次序，其他格式请用同格式整稿替换')
     text=raw.decode('utf-8-sig')
@@ -635,7 +638,7 @@ async def reviewed(name,p,stamp,raw,result,mode,body,verify_source=None):
     try:
         log,_=start(mode+'文档',name,'电脑弹窗')
         note='跨样式文字按原长度比例分配，已核对正文结构和非正文部件。' if mode=='写回' and p.suffix.lower()=='.docx' else ''
-        message=f'PaperLink · {mode}原文件（先加密备份）\n{p}\n请确认 Word 或 WPS 已关闭此文档。\n{note}\n\n'+body
+        message=f'PaperLink · {mode}原文件（先加密备份）\n{p}\n请确认 XMind、Word 或 WPS 已关闭此文档。\n{note}\n\n'+body
         deadline=time.monotonic()+90
         try:ok=await asyncio.wait_for(popup(message),90)
         except Exception:
