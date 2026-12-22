@@ -3,6 +3,26 @@ from unittest.mock import patch,Mock
 from pathlib import Path
 import paper,pl3_actions as ops
 class Checks(unittest.TestCase):
+    def test_app_dot_names(self):
+        import space
+        for leaf in ('.appdata','.config.json','.cache','.lock'):
+            space.app_leaf(leaf)
+            self.assertRaises(ValueError,paper.component,leaf)
+        for leaf in ('.','..','../file','.bad:stream','.bad.','.bad ','x/y','~tmp','CON','bad\\dir'):
+            self.assertRaises(ValueError,space.app_leaf,leaf)
+        folder=self.d/'.config'
+        folder.mkdir()
+        (folder/'.data').write_bytes(b'fixture')
+        rows,_=space.tree_inventory(self.d,True)
+        self.assertIn('.config/.data',[x[0] for x in rows])
+
+    def test_split_app_paths(self):
+        import space
+        with patch.dict(os.environ,{'LOCALAPPDATA':str(self.d),'APPDATA':str(self.w)}):
+            paths=space.app_paths()
+            for key in ('豆包·Local/Doubao/Application','豆包·Local/Doubao/User Data','网易云音乐·Local/NetEase/CloudMusic/Cache','腾讯会议·Roaming/Tencent/WeMeet/Global/Data'):
+                self.assertIn(key,paths)
+            self.assertEqual(paths['酷狗·Roaming/KuGou8'][1],self.w/'KuGou8')
     def test_backup_guard73(self):
         import space
         (self.x/'other.txt').write_bytes(b'other')

@@ -571,7 +571,7 @@ def map_bytes(text):
             topic['structureClass']='org.xmind.ui.map.unbalanced'
         stack[depth:]=[topic]
     require(stack,'中心主题为空')
-    files={'content.json':[sheet],'metadata.json':{'creator':{'name':'PaperLink','version':'7.3'},'activeSheetId':sheet['id']}}
+    files={'content.json':[sheet],'metadata.json':{'creator':{'name':'PaperLink','version':'7.3.1'},'activeSheetId':sheet['id']}}
     files['manifest.json']={'file-entries':{k:{} for k in files}}
     out=io.BytesIO()
     with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
@@ -1034,7 +1034,20 @@ def app_paths():
        ('微信','Local','Tencent/WeChat/Cache'),('微信','Local','Tencent/Weixin/Cache'),
        ('酷狗','Local','KuGou/Cache'),('网易云音乐','Local','NetEase/CloudMusicWeb')]:
         result[family+'·'+area+'/'+leaf]=(family,(local if area=='Local' else roam)/leaf,'')
+    for family,area,leaf,label in [
+        ('豆包','Local','Doubao/Application','程序目录'),
+        ('豆包','Local','Doubao/User Data','用户数据'),
+        ('网易云音乐','Local','NetEase/CloudMusic/Cache','缓存'),
+        ('腾讯会议','Roaming','Tencent/WeMeet/Global/Data','应用数据')]:
+        result[family+'·'+area+'/'+leaf]=(family,(local if area=='Local' else roam)/leaf,'')
     return result
+
+def candidate_kind(p,exe):
+    if p.name=='Application':return '程序目录'
+    if p.name=='User Data':return '用户数据'
+    if p.name=='Cache':return '缓存'
+    if (p/'Application').is_dir() or (p/'Cache').is_dir():return '父目录，与子项重叠，优先选子项'
+    return '程序或混合目录' if exe or any(p.glob('*.exe')) else '应用数据'
 
 def app_candidates():
     import pl3_actions as ops,json
@@ -1051,7 +1064,7 @@ def app_candidates():
             if not p.is_dir() or (exe and not (p/exe).is_file()):continue
             size,_,_,skip,partial=scan(p,min(deadline,time.monotonic()+1.5))
             apps.append(dict(target=key,bytes_seen=size,partial=partial,skipped=skip,
-                         type='程序或混合目录' if exe or any(p.glob('*.exe')) else '应用数据'))
+                         type=candidate_kind(p,exe)))
         except (ValueError,RuntimeError,OSError):missing.append(key)
     return dict(installed=records,candidates=apps,skipped=missing,drives=drives(),
         note='注册表为估计，仅固定候选可预览；程序、数据可能混合。先退出软件。跳过系统安装、共享根和聊天记录根目录。')
@@ -1060,6 +1073,15 @@ def require_closed(family):
     import pl3_actions as ops,json
     running=json.loads(ops.powershell('运行软件'))
     require(isinstance(running,list) and running and not any(str(proc).lower().startswith(FAMILIES[family]) for proc in running),'请先彻底退出'+family+'及相关后台，不自动结束进程')
+
+def app_leaf(name):
+    # Only filesystem-enumerated children of a fixed app root. Never accept input paths.
+    import paper
+    if name.startswith('.'):
+        require(name not in ('.','..') and not name.endswith('.'),'无效目录项')
+        paper.component('x'+name)
+    else:
+        paper.component(name)
 
 def tree_inventory(root,hashes=False):
     import paper
@@ -1072,7 +1094,7 @@ def tree_inventory(root,hashes=False):
         with os.scandir(folder) as contents:
             for item in contents:
                 p=Path(item.path)
-                paper.component(p.name)
+                app_leaf(p.name)
                 st=p.lstat()
                 require(not stat.S_ISLNK(st.st_mode) and not getattr(st,'st_file_attributes',0)&0x405404,'跳过含链接、系统项、加密或占位文件的目录')
                 rel=p.relative_to(root).as_posix()
@@ -1160,6 +1182,7 @@ def application_plan(action,key):
     moving=action=='迁移软件目录'
     if moving:
         physical(src)
+        if src.name=='Application':require(any(src.glob('*.exe')) or (src/'app').is_dir(),'不是预期的程序目录')
         if exe:paper.ordinary(src/exe)
         require(not any(os.path.lexists(x) for x in (backup,dest,receipt)),'目标、备份或迁移记录已存在，请先核对')
         base=src

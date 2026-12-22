@@ -30,8 +30,8 @@ async def test():
                 out=await s.call_tool(tool,kwargs)
                 assert bool(out.isError)==error,(tool,str(out.content)[:240])
                 if not error and tool!='save_new_draft': return json.loads(out.content[0].text)
-            assert (await call('file_check'))['version']=='7.3'
-            assert (await call('confirmation_status'))['version']=='7.3'
+            assert (await call('file_check'))['version']=='7.3.1'
+            assert (await call('confirmation_status'))['version']=='7.3.1'
             await call('disk_task',True,action='清理',target='../outside')
             await call('disk_task',True,action='清理',target='临时文件',mode='执行')
             assert (await call('find_documents',keyword='a.txt'))['total']==1
