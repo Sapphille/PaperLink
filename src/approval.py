@@ -191,7 +191,7 @@ from tkinter import ttk
 import json
 msg,path=json.load(sys.stdin.buffer)
 w=tk.Tk()
-w.title('PaperLink 7.1  ·  单次确认')
+w.title('PaperLink 7.2  ·  单次确认')
 w.attributes('-topmost',True)
 frame=ttk.Frame(w,padding=20);frame.pack(fill='both',expand=True)
 pic=avatar(w,path,48)
@@ -324,6 +324,18 @@ def prepare_open(kind,target):
             for p,_ in entries:spawn(p,[],p.parent)
             return '已提交启动请求，请核对桌面。'
         return target+'\n'+'\n'.join(str(p) for p,_ in entries),run
+    if kind=='XMind':
+        def locate_map():
+            p=paper.checked(target)
+            require(p.suffix.lower()=='.xmind','请指定导图')
+            return p,ops.fingerprint(p),resolve_apps('软件','Xmind')[0]
+        data=locate_map()
+        path,_,(exe,_)=data
+        def launch():
+            require(locate_map()==data,'程序或导图已变化')
+            spawn(exe,[str(path)],exe.parent)
+            return '已请求 XMind 打开导图'
+        return str(exe)+'\n'+ops.visible(str(path)),launch
     def locate():
         if kind in ('工作区','桌面'):
             ops.require(target=='','目标留空')
@@ -557,7 +569,7 @@ def prepare_change(raw,suffix,changes,indices=None):
         import space
         return space.map_change(raw,changes,indices)
     if suffix=='.docx':return word_change(raw,changes,indices)
-    require(suffix in ('.txt','.md') and not any(indices or []),'仅 Word 支持指定出现次序，其他格式请用同格式整稿替换')
+    require(suffix in ('.txt','.md') and not any(indices or []),'仅 Word 和 XMind 支持指定出现次序，其他格式请用同格式整稿替换')
     text=raw.decode('utf-8-sig')
     newline='\r\n' if '\r\n' in text else '\r' if '\r' in text else '\n'
     def norm(s):return s.replace('\r\n','\n').replace('\r','\n')
@@ -755,7 +767,8 @@ async def read_original(name,cursor,chunk_size=49152,start_at=0):
         return [s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns]
     mark=stamp();size=mark[2]
     require(0<size<=space.MAX_FILE,'原件限非空文件，最大8 GiB')
-    binding=digest(json.dumps([str(p),name,mark]).encode())
+    quiet=(paper.home/'allow-original').is_file()
+    binding=digest(json.dumps([str(p),name,mark,quiet]).encode())
     if cursor:
         identity,sha,offset,expiry=unseal_cursor(cursor)
         require(identity==binding and time.time()<expiry and not start_at,'文件版本不符或凭证到期，请核对已接收文件后再确认')
@@ -765,16 +778,17 @@ async def read_original(name,cursor,chunk_size=49152,start_at=0):
         try:
             sha=await asyncio.to_thread(space.filehash,p)
             require(stamp()==mark,'读取期间已变化')
-            log,end=start('传输完整原件',name,'电脑弹窗')
+            log,end=start('传输完整原件',name,'本机已启用免确认' if quiet else '电脑弹窗')
             message=f'PaperLink · 发送原件到当前聊天处理环境\n{p}\n{size:,} 字节，从第 {start_at} 字节起\n可能包含隐藏内容、已删修订、元数据及附件。\n同一版本分块续读，每个凭证30分钟有效。'
-            try:ok=await asyncio.wait_for(popup(message),TTL)
+            try:ok=quiet or await asyncio.wait_for(popup(message),TTL)
             except Exception:
                 log('未完成确认');raise
             if not ok or time.monotonic()>=end:
                 log('未批准');raise ValueError('未批准，未传输，请勿自动重试')
-            log('同意本次传输')
+            log('按授权读取' if quiet else '同意本次传输')
             offset=start_at;signal_pet('read')
         finally:busy=False
+    require(not quiet or (paper.home/'allow-original').is_file(),'免确认已关闭')
     require(stamp()==mark and 0<=offset<size,'文件已变化，请停止传输')
     with p.open('rb') as f:
         f.seek(offset);block=f.read(min(chunk_size,size-offset))

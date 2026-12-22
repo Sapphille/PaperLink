@@ -84,7 +84,7 @@ import hashlib,base64,io,zipfile,re,tempfile
 from contextlib import contextmanager
 MiB=1<<20
 OFFICE={'.docx':'word/document.xml','.xlsx':'xl/workbook.xml','.pptx':'ppt/presentation.xml'}
-DELIVERY=set(OFFICE)|{'.pdf','.png','.jpg','.jpeg','.txt','.md'}
+DELIVERY=set(OFFICE)|{'.xmind','.pdf','.png','.jpg','.jpeg','.txt','.md'}
 
 def desktop_file(name,formats):
     import paper
@@ -198,6 +198,9 @@ def validate_stream(f,ext,size):
         for b in iter(lambda:f.read(MiB),b''):
             require(b'\0' not in b,'文字文件含空字节');decoder.decode(b)
         decoder.decode(b'',final=True)
+    elif ext=='.xmind':
+        require(size<=32*MiB and head.startswith(b'PK\x03\x04'),'导图限32 MiB 标准 ZIP')
+        with zipfile.ZipFile(f) as z:check_map(z)
     elif ext=='.zip':
         with zipfile.ZipFile(f) as z:
             for e in archive_entries(z):
@@ -568,7 +571,7 @@ def map_bytes(text):
             topic['structureClass']='org.xmind.ui.map.unbalanced'
         stack[depth:]=[topic]
     require(stack,'中心主题为空')
-    files={'content.json':[sheet],'metadata.json':{'creator':{'name':'PaperLink','version':'7.1'},'activeSheetId':sheet['id']}}
+    files={'content.json':[sheet],'metadata.json':{'creator':{'name':'PaperLink','version':'7.2'},'activeSheetId':sheet['id']}}
     files['manifest.json']={'file-entries':{k:{} for k in files}}
     out=io.BytesIO()
     with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
@@ -603,3 +606,165 @@ def map_change(raw,changes,indices):
             for key in z.namelist():
                 if key!='content.json':require(check.read(key)==z.read(key),'附件复核失败')
     return out.getvalue()
+
+def check_map(z):
+    """Validate external maps without unpacking resources onto disk."""
+    import json
+    sheets=map_content(z)
+    require(isinstance(sheets,list),'仅接收新版 JSON 导图')
+    for item in z.infolist():
+        name=item.filename
+        if item.is_dir() or name=='content.json':continue
+        if name in ('manifest.json','metadata.json'):
+            require(item.file_size<=4*MiB and isinstance(json.loads(z.read(item)),dict),'导图清单异常')
+        elif name in ('content.xml','styles.xml','meta.xml','META-INF/manifest.xml'):
+            require(item.file_size<=12*MiB,'兼容部件过大')
+            root=xml_root(z.read(item))
+            for el in root.iter():
+                for k,v in el.attrib.items():
+                    if k.split('}')[-1].lower() in ('href','src'):
+                        require(v.startswith(('xap:resources/','xmind:#','#','https://','http://')),'拒绝外部文件链接')
+        else:
+            ext=Path(name).suffix.lower()
+            require(name.startswith(('resources/','Thumbnails/')) and ext in ('.jpg','.jpeg','.png','.gif','.webp'),'仅接收带常规图片的导图')
+            validate_bytes(z.read(item),ext)
+    def inspect(obj):
+        if isinstance(obj,dict):
+            for key,v in obj.items():
+                if key.lower() in ('href','src','xlink:href','hyperlink') and isinstance(v,str):
+                    require(re.fullmatch(r'xap:resources/[^/\\:]+',v) or v.startswith(('https://','http://','xmind:#','#')),'不支持文件链接或特殊协议')
+                inspect(v)
+        elif isinstance(obj,list):
+            for v in obj:inspect(v)
+    inspect(sheets)
+    require(any(row[0]==0 for row in map_rows(sheets)) and z.testzip() is None,'导图损坏')
+    return sheets
+
+def compose_map(outline,template,source,sha256,operations):
+    import paper,json,uuid
+    def uid():return uuid.uuid4().hex
+    def load(name):
+        path=paper.checked(name)
+        require(path.suffix.lower()=='.xmind' and path.stat().st_size<=32*MiB,'请用不超过32 MiB的导图')
+        return path.read_bytes()
+    def dump(obj):return json.dumps(obj,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
+    require(len(operations)<=500000 and len(outline)<=300000,'单次输入过长')
+    ops=json.loads(operations)
+    require(isinstance(ops,list) and len(ops)<=500,'操作需为数组，最多500步')
+    if source:
+        require(not (outline or template),'已有导图编辑与套用模板不能同时进行')
+        data=load(source)
+        require(hashlib.sha256(data).hexdigest()==sha256,'来源已变更，请重读')
+    else:
+        require(outline.strip() and not sha256,'请提供大纲')
+        data=map_bytes(outline)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        sheets=check_map(z)
+        extras={k:z.read(k) for k in z.namelist() if k.startswith('resources/') and not k.endswith('/')}
+        meta=json.loads(z.read('metadata.json')) if 'metadata.json' in z.namelist() else {}
+    if template:
+        with zipfile.ZipFile(io.BytesIO(load(template))) as z:
+            base=map_content(z)
+            require(isinstance(base,list) and base[0].get('theme'),'模板需为含主题的新版导图')
+            theme=base[0]['theme']
+            require(b'xap:' not in dump(theme),'不支持带资源引用的主题')
+            sheets[0]['theme']=theme
+            root=sheets[0]['rootTopic']
+            sample=base[0]['rootTopic']
+            for k in ('structureClass','style'):
+                if k in sample:root[k]=sample[k]
+    # Stable numbers across moves. Never use text matching to select a branch.
+    nodes={}; owners={}; parents={}
+    for sheet in sheets:
+        for depth,kind,title,note,node in map_rows([sheet]):
+            if node is None:continue
+            n=len(nodes)+1
+            nodes[n]=node;owners[n]=sheet
+            if depth:
+                parents[n]=(stack[depth-1],kind)
+            else:stack=[]
+            stack[depth:]=[n]
+    serial=len(nodes)
+    def pick(i):
+        require(type(i)==int and i in nodes,'主题序号不存在')
+        return nodes[i]
+    def children(obj):return obj.setdefault('children',{}).setdefault('attached',[])
+    def modifiable(node):
+        require(not node.get('summaries') and not node.get('boundaries'),'请先处理已有概要或外框，避免范围错位')
+    def insert(parent,child,op):
+        modifiable(parent)
+        items=children(parent)
+        pos=op.get('index',len(items))
+        require(type(pos)==int and 0<=pos<=len(items),'插入位置越界')
+        items.insert(pos,child)
+    def title(op):
+        t=op['title']
+        require(isinstance(t,str) and t.strip(),'标题不能为空')
+        return t
+    for op in ops:
+        i=op['id'];node=pick(i);sheet=owners[i];act=op['op']
+        if act=='add':
+            child={'id':uid(),'class':'topic','title':title(op)}
+            insert(node,child,op)
+            serial+=1;nodes[serial]=child;owners[serial]=sheet;parents[serial]=(i,'attached')
+        elif act in ('move','delete'):
+            require(i in parents and parents[i][1]=='attached','仅操作普通子分支')
+            old=pick(parents[i][0]);modifiable(old)
+            branch={id(t) for _,_,_,_,t in map_rows([{'rootTopic':node}]) if t is not None}
+            affected={j for j,t in nodes.items() if id(t) in branch}
+            if act=='move':
+                j=op['parent'];target=pick(j)
+                require(j not in affected and owners[j] is sheet,'不能移入自身或跨画布')
+            children(old).remove(node)
+            if act=='move':
+                insert(target,node,op);parents[i]=(j,'attached')
+            else:
+                gone={nodes[j]['id'] for j in affected}
+                require(not any(r.get('end1Id') in gone or r.get('end2Id') in gone for r in sheet.get('relationships',[])),'分支含联系线，请先处理联系线')
+                for j in affected:del nodes[j]
+        elif act=='note':
+            require(isinstance(op['text'],str),'备注必须为文字')
+            node['notes']={'plain':{'content':op['text']}}
+        elif act=='style':
+            style=node.setdefault('style',{'id':uid()})
+            props=style.setdefault('properties',{})
+            for key,field in [('color','fo:color'),('fill','svg:fill')]:
+                if key in op:
+                    require(re.fullmatch('#[0-9a-fA-F]{6}',op[key]),'颜色使用#RRGGBB')
+                    props[field]=op[key]
+            if 'fill' in op:props['fill-pattern']='solid'
+            if 'size' in op:
+                require(type(op['size'])==int and 6<=op['size']<=128,'字号超出范围')
+                props['fo:font-size']=str(op['size'])+'pt'
+            if 'bold' in op:props['fo:font-weight']='bold' if op['bold'] else 'normal'
+        elif act=='marker':
+            require(re.fullmatch(r'(priority-[1-9]|flag-(red|green|blue|orange|yellow|purple))',op['value']),'不支持该标记')
+            node.setdefault('markers',[]).append({'markerId':op['value']})
+        elif act=='image':
+            path=paper.checked(op['path']);ext=path.suffix.lower()
+            require(ext in ('.jpg','.jpeg','.png') and path.stat().st_size<=12*MiB,'图片限12 MiB PNG/JPEG')
+            img=path.read_bytes();validate_bytes(img,ext)
+            key='resources/'+hashlib.sha256(img).hexdigest()+ext
+            extras[key]=img
+            require(sum(map(len,extras.values()))<=64*MiB,'图片合计超过64 MiB')
+            node['image']={'src':'xap:'+key}
+        elif act=='link':
+            other=pick(op['to'])
+            require(owners[op['to']] is sheet and other is not node,'联系线需同画布两个主题')
+            sheet.setdefault('relationships',[]).append({'id':uid(),'class':'relationship','end1Id':node['id'],'end2Id':other['id'],'title':title(op)})
+        elif act=='summary':
+            start,end=op['start'],op['end']
+            require(type(start)==type(end)==int and 0<=start<=end<len(children(node)),'概要范围无效')
+            ref=uid()
+            node.setdefault('summaries',[]).append({'id':uid(),'class':'summary','range':f'({start},{end})','topicId':ref})
+            node['children'].setdefault('summary',[]).append({'id':ref,'class':'topic','title':title(op)})
+        else:raise ValueError('未知操作')
+    count=sum(row[-1] is not None for row in map_rows(sheets))
+    extras.update({'content.json':dump(sheets),'metadata.json':dump(meta)})
+    extras['manifest.json']=dump({'file-entries':{k:{} for k in extras}})
+    out=io.BytesIO()
+    with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
+        for k,v in extras.items():z.writestr(k,v)
+    result=out.getvalue()
+    validate_bytes(result,'.xmind')
+    return result,count

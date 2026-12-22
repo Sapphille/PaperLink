@@ -3,6 +3,56 @@ from unittest.mock import patch,Mock
 from pathlib import Path
 import paper,pl3_actions as ops
 class Checks(unittest.TestCase):
+    def test_quiet_original(self):
+        import approval as a,asyncio
+        from unittest.mock import AsyncMock
+        flag=paper.home/'allow-original'
+        flag.touch()
+        with patch.object(a,'popup',AsyncMock(return_value=False)) as pop,patch.object(a,'seal_cursor',json.dumps),patch.object(a,'unseal_cursor',json.loads):
+            self.assertTrue(paper.file_check()['quiet_original'])
+            token=asyncio.run(paper.read_original(self.key,'',3))['next_cursor']
+            self.assertRaises(ValueError,asyncio.run,paper.read_original('../outside.txt'))
+            pop.assert_not_awaited()
+            flag.unlink()
+            self.assertRaises(ValueError,asyncio.run,paper.read_original(self.key,token))
+            self.assertRaises(ValueError,asyncio.run,paper.read_original(self.key))
+            pop.assert_awaited_once()
+
+    def test_map_tools(self):
+        import approval as a,asyncio,zipfile,base64,space
+        name='桌面/map.xmind'
+        self.d.joinpath('pic.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='))
+        opset=[dict(op='add',id=1,title='第三'),dict(op='move',id=3,parent=2),dict(op='delete',id=4),
+               dict(op='style',id=2,bold=True,color='#334455'),dict(op='marker',id=2,value='priority-1'),
+               dict(op='note',id=2,text='备注'),dict(op='image',id=2,path='桌面/pic.png'),
+               dict(op='link',id=2,to=3,title='联系'),dict(op='summary',id=1,start=0,end=1,title='总结')]
+        res=paper.xmind_map(name,'中心\n\t第一\n\t第二\n\t待删',operations=json.dumps(opset))
+        self.assertTrue(paper.file_check(name)['overwrite'])
+        with zipfile.ZipFile(self.d/'map.xmind') as z:
+            sh=space.check_map(z)[0];root=sh['rootTopic']
+            self.assertEqual(sh['relationships'][0]['title'],'联系')
+            self.assertEqual(root['summaries'][0]['topicId'],root['children']['summary'][0]['id'])
+            first,last=root['children']['attached']
+            self.assertEqual(last['title'],'第三')
+            self.assertEqual(first['children']['attached'][0]['title'],'第二')
+            self.assertIn(first['image']['src'][4:],z.namelist())
+            self.assertEqual(first['style']['properties']['fo:color'],'#334455')
+            self.assertEqual(first['markers'][0]['markerId'],'priority-1')
+        self.assertIn('备注',paper.read_draft(name)['text'])
+        self.assertRaises(ValueError,paper.xmind_map,'bad.xmind','中心\n\t甲\n\t\t乙',operations='[{"op":"move","id":2,"parent":3}]')
+        other=paper.xmind_map('copy.xmind',source=name,sha256=res['sha256'],operations='[{"op":"note","id":2,"text":"updated"}]')
+        preview=asyncio.run(paper.replace_document(name,res['sha256'],'预览','copy.xmind',other['sha256']))
+        self.assertIn('预览',preview['status'])
+        self.assertNotIn('updated',paper.read_draft(name)['text'])
+        with patch.object(a,'resolve_apps',return_value=[(Path('Xmind.exe'),'mock')]),patch.object(a,'spawn') as spawn:
+            a.prepare_open('XMind',name)[1]()
+            self.assertEqual(spawn.call_args.args[1],[str(self.d/'map.xmind')])
+        raw=(self.w/'copy.xmind').read_bytes()
+        paper.deliver_file('received.xmind',a.digest(raw),len(raw),0,base64.b64encode(raw).decode())
+        self.assertEqual(raw,(self.d/'received.xmind').read_bytes())
+        with zipfile.ZipFile(self.w/'copy.xmind','a') as z:z.writestr('resources/file.exe',b'bad')
+        self.assertRaises(ValueError,space.validate_bytes,(self.w/'copy.xmind').read_bytes(),'.xmind')
+
     def test_xmind(self):
         import asyncio,approval,io,zipfile
         name='桌面/课堂.xmind'
@@ -245,6 +295,14 @@ class Checks(unittest.TestCase):
             r=asyncio.run(a.edit(name,a.digest(original),[('阅读','写作')],'写回',''))
             self.assertIn('写作',paper.read_draft(name)['text'])
             asyncio.run(a.edit(name,r['sha256'],[],'还原',r['backup_id']))
+            self.assertEqual(original,(self.d/'课程.xmind').read_bytes())
+            new=paper.xmind_map('replacement.xmind','新课\n\t章节')
+            (paper.home/'allow-original').touch()
+            with patch.object(a,'popup',AsyncMock(return_value=True)) as confirm:
+                saved=asyncio.run(paper.replace_document(name,a.digest(original),'整稿覆盖','replacement.xmind',new['sha256']))
+                confirm.assert_awaited_once()
+            self.assertEqual((self.d/'课程.xmind').read_bytes(),(self.w/'replacement.xmind').read_bytes())
+            asyncio.run(a.edit(name,saved['sha256'],[],'还原',saved['backup_id']))
             self.assertEqual(original,(self.d/'课程.xmind').read_bytes())
     def test_docx_multi(self):
         import approval as a,io

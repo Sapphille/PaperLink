@@ -100,7 +100,7 @@ def login(enabled):
     shortcut.Arguments='"'+str(base/'panel.py')+'" --background'
     shortcut.WorkingDirectory=str(base)
     shortcut.Save()
-root=Tk(); root.title('PaperLink 7.1   ·   本地控制台')
+root=Tk(); root.title('PaperLink 7.2   ·   本地控制台')
 root.option_add('*Font',('Microsoft YaHei UI',10))
 def error(t,v,b): messagebox.showerror('未完成',str(v) if isinstance(v,ValueError) else f'{t.__name__}，请确认程序目录和权限后重试')
 root.report_callback_exception=error
@@ -189,6 +189,15 @@ def select():
 deep=BooleanVar()
 check(p,'新添加的目录包含子目录（最多 8 层）',deep)
 r=row(p);button(r,'添加我的桌面',lambda:change(desktop));button(r,'选择其他文件夹',select);button(r,'移除选中授权',change)
+original_marker=base/'allow-original'
+quiet=BooleanVar(value=original_marker.is_file())
+def toggle_original():
+    try:
+        if quiet.get():original_marker.touch()
+        else:original_marker.unlink(missing_ok=True)
+    finally:quiet.set(original_marker.is_file())
+ttk.Checkbutton(p,text='免确认读取完整原件（工作区和所有授权目录，含隐藏修订、元数据和附件）',
+                variable=quiet,command=toggle_original).pack(anchor='w',pady=3)
 submarker=base/'allow-subdelivery'
 subdelivery=BooleanVar(value=submarker.is_file())
 def toggle_subdelivery():
