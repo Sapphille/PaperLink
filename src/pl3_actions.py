@@ -477,3 +477,17 @@ async def manage(action,sources,destination):
         except OSError:result+='，记录写入失败'
         return result
     finally:a.busy=False
+
+SCRIPTS['四类应用']=INFO+r"""
+$paths=@('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*')
+$items=@(Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match '豆包|Doubao|酷狗|Kugou|网易|NetEase|CloudMusic|腾讯|Tencent|微信|WeChat|Weixin|^QQ' } | ForEach-Object {
+ $place=[string]$_.InstallLocation
+ if (!$place -and $_.DisplayIcon -match '^"?([a-zA-Z]:\\[^"]+?\.exe)'){ $place=[IO.Path]::GetDirectoryName($Matches[1]) }
+ if (!$place -and $_.UninstallString -match '^"?([a-zA-Z]:\\[^"]+?\.exe)'){ $place=[IO.Path]::GetDirectoryName($Matches[1]) }
+ [pscustomobject]@{name=[string]$_.DisplayName;location=$place;MiB=[math]::Round($_.EstimatedSize/1024,1)}
+})
+ConvertTo-Json -InputObject $items -Depth 3 -Compress
+"""
+SCRIPTS['运行软件']=INFO+r"""
+ConvertTo-Json -InputObject @(Get-Process | ForEach-Object {$_.ProcessName}) -Compress
+"""

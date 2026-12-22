@@ -191,7 +191,7 @@ from tkinter import ttk
 import json
 msg,path=json.load(sys.stdin.buffer)
 w=tk.Tk()
-w.title('PaperLink 7.2.1  ·  单次确认')
+w.title('PaperLink 7.3  ·  单次确认')
 w.attributes('-topmost',True)
 frame=ttk.Frame(w,padding=20);frame.pack(fill='both',expand=True)
 pic=avatar(w,path,48)

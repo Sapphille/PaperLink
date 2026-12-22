@@ -100,7 +100,7 @@ def login(enabled):
     shortcut.Arguments='"'+str(base/'panel.py')+'" --background'
     shortcut.WorkingDirectory=str(base)
     shortcut.Save()
-root=Tk(); root.title('PaperLink 7.2.1   ·   本地控制台')
+root=Tk(); root.title('PaperLink 7.3   ·   本地控制台')
 root.option_add('*Font',('Microsoft YaHei UI',10))
 def error(t,v,b): messagebox.showerror('未完成',str(v) if isinstance(v,ValueError) else f'{t.__name__}，请确认程序目录和权限后重试')
 root.report_callback_exception=error
@@ -214,7 +214,7 @@ import approval
 approval.history_page(page('  记录与恢复  '))
 approval.shortcuts(page(' 快捷启动 '))
 p=page('  C 盘空间  ')
-label(p,'只统计常见目录的文件大小和时间。结果保存在工作区，供你和 ChatGPT 查看。不会自动删除文件。')
+label(p,'下方扫描仅统计常见目录。刷新 ChatGPT 工具后可请求深度扫描、缓存清理和 E 盘迁移。执行前核对本机确认框，清理不经过回收站。')
 q=queue.Queue()
 result=StringVar()
 def calculate():

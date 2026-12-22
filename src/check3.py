@@ -3,6 +3,99 @@ from unittest.mock import patch,Mock
 from pathlib import Path
 import paper,pl3_actions as ops
 class Checks(unittest.TestCase):
+    def test_backup_guard73(self):
+        import space
+        (self.x/'other.txt').write_bytes(b'other')
+        rows=space.tree_inventory(self.d)[0]
+        self.assertRaises(ValueError,space.can_release,rows,self.x)
+        self.assertRaises(ValueError,space.physical,self.d/'..'/'desktop')
+        if os.name!='nt':
+            (self.x/'alias').symlink_to(self.dfile)
+            self.assertRaises(ValueError,space.tree_inventory,self.x)
+            self.assertRaises(ValueError,space.physical,self.x/'alias')
+
+    def test_changed73(self):
+        import time,space
+        p=self.d/'one.tmp';p.write_bytes(b'old')
+        os.utime(p,(time.time()-45*86400,)*2)
+        with patch.object(space,'cache_roots',return_value={'test':(self.d,30,'tmp')}),patch.object(space,'on_volume',return_value=True),patch.object(Path,'home',return_value=self.d):
+            _,_,commit=space.disk_plan('清理','test')
+            p.write_bytes(b'new data')
+            self.assertEqual(commit()['removed'],0)
+            self.assertTrue(p.exists())
+        with patch.object(ops,'powershell',return_value='["DoubaoHelper"]'):
+            self.assertRaises(ValueError,space.require_closed,'豆包')
+
+    def test_disk_cache(self):
+        import space,asyncio,time,approval
+        from unittest.mock import AsyncMock
+        temp=self.d/'Temp';temp.mkdir()
+        old=temp/'file.tmp';old.write_bytes(b'abc')
+        recent=temp/'new.tmp';recent.write_bytes(b'new')
+        keep=temp/'file.docx';keep.write_bytes(b'important')
+        for p in (old,keep):os.utime(p,(time.time()-40*86400,)*2)
+        with patch.object(space,'cache_roots',return_value={'test':(temp,30,'tmp')}),patch.object(space,'on_volume',return_value=True),patch.object(Path,'home',return_value=self.d),patch.object(space,'drives',return_value={}):
+            view=asyncio.run(paper.disk_task('清理','test'))
+            self.assertEqual(view['estimated_bytes'],3)
+            def run():return asyncio.run(paper.disk_task('清理','test','执行',view['preview_id']))
+            with patch.object(approval,'popup',AsyncMock(return_value=False)):run()
+            self.assertTrue(old.exists())
+            with patch.object(approval,'popup',AsyncMock(return_value=True)):
+                self.assertEqual(run()['removed'],1)
+            self.assertTrue(keep.exists() and recent.exists())
+            self.assertRaises(ValueError,run)
+            self.assertRaises(ValueError,space.disk_plan,'清理','../other')
+            self.assertFalse(space.eligible(Path('notes.db'),'web'))
+            self.assertTrue(space.eligible(Path('0123456789abcdef_0'),'web'))
+
+    def test_disk_scan73(self):
+        import space
+        (self.d/'course.zip').write_bytes(b'A'*space.MiB)
+        shutil.copyfile(self.d/'course.zip',self.d/'another.zip')
+        with patch.object(space,'on_volume',return_value=True),patch.object(space,'disk_roots',return_value={'桌面':self.d}),patch.object(paper,'home',self.w):
+            self.assertEqual(space.deep_usage('桌面')['bytes_seen'],2*space.MiB+8)
+            self.assertRaises(ValueError,space.deep_usage,'桌面','../x')
+        with patch.object(space,'on_volume',return_value=True):
+            self.assertEqual(space.duplicate_data()['group_count'],1)
+
+    def test_move73(self):
+        import space
+        target=self.x/'out.txt'
+        def copy(p,d):
+            with d.open('xb') as f:f.write(p.read_bytes())
+        with patch.object(space,'on_volume',return_value=True),patch.object(space,'archive_path',return_value=target),patch.object(space,'copy_exclusive',copy),patch.object(paper,'home',self.d.parent/'private'),patch.object(space,'migration_source',return_value=self.dfile):
+            _,_,commit=space.disk_plan('迁移到E盘',self.key)
+            commit()
+            self.assertFalse(self.dfile.exists())
+            self.assertEqual(target.read_bytes(),b'original')
+
+    def test_app_switch_failure(self):
+        import space
+        backup=self.x/'old'
+        with patch.object(space,'junction',side_effect=OSError('blocked')):
+            self.assertRaises(OSError,space.switch_tree,self.d,self.w,backup)
+        self.assertTrue(self.dfile.exists())
+        self.assertFalse(backup.exists())
+
+    def test_app_move73(self):
+        import space
+        src=self.d/'demo';src.mkdir()
+        (src/'app.txt').write_bytes(b'app')
+        dest=self.x/'moved';backup=self.d/'backup';receipt=self.w/'ticket.json'
+        def fake_link(d,p):p.mkdir()
+        def fake_copy(p,d):shutil.copy2(p,d)
+        def locate(key):return '豆包',src,'',dest,backup,receipt
+        with patch.object(space,'app_locations',locate),patch.object(space,'create_private',lambda p:p.mkdir()),patch.object(space,'require_closed'),patch.object(space,'junction',fake_link),patch.object(space,'valid_link',return_value=True),patch.object(space,'copy_exclusive',fake_copy):
+            for op in ('撤回软件迁移','释放迁移备份'):
+                _,_,commit=space.application_plan('迁移软件目录','sample')
+                commit()
+                self.assertEqual((dest/'app.txt').read_bytes(),b'app')
+                self.assertTrue(backup.exists())
+                space.application_plan(op,'sample')[2]()
+                self.assertFalse(backup.exists())
+                if op=='撤回软件迁移':
+                    self.assertTrue((src/'app.txt').exists())
+                    shutil.rmtree(dest)
     def test_xmind_registration(self):
         import approval as a
         path=self.w/'Xmind.exe'

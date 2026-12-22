@@ -571,7 +571,7 @@ def map_bytes(text):
             topic['structureClass']='org.xmind.ui.map.unbalanced'
         stack[depth:]=[topic]
     require(stack,'中心主题为空')
-    files={'content.json':[sheet],'metadata.json':{'creator':{'name':'PaperLink','version':'7.2'},'activeSheetId':sheet['id']}}
+    files={'content.json':[sheet],'metadata.json':{'creator':{'name':'PaperLink','version':'7.3'},'activeSheetId':sheet['id']}}
     files['manifest.json']={'file-entries':{k:{} for k in files}}
     out=io.BytesIO()
     with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
@@ -768,3 +768,485 @@ def compose_map(outline,template,source,sha256,operations):
     result=out.getvalue()
     validate_bytes(result,'.xmind')
     return result,count
+
+# Disk housekeeping. Only fixed, narrowly scoped leaves qualify for cleanup.
+def on_volume(p,letter):
+    return os.name=='nt' and p.drive.upper()==letter+':' and p.is_absolute()
+
+def physical(p):
+    require(p.is_absolute() and not str(p).startswith('\\') and '..' not in p.parts,'非本地路径')
+    for d in reversed((p,*p.parents)):
+        st=d.lstat()
+        require(not stat.S_ISLNK(st.st_mode) and not getattr(st,'st_file_attributes',0)&0x401400,'跳过链接或云占位项')
+    require(p.resolve(strict=True)==p,'路径发生重定向')
+    return p
+
+def disk_roots():
+    import paper
+    local=Path(os.environ['LOCALAPPDATA'])
+    roam=Path(os.environ['APPDATA'])
+    items={'Local':local,'Roaming':roam,'用户':Path.home(),'桌面':paper.desktop_path(),
+           'ProgramData':Path('C:/ProgramData'),'Program Files':Path('C:/Program Files'),
+           'Program Files (x86)':Path('C:/Program Files (x86)'),'Windows':Path('C:/Windows')}
+    for name,fid in [('下载','374DE290-123F-4565-9164-39C4925E467B'),('文档','FDD39AD0-238F-46AF-ADB4-6C85480369C7')]:
+        try:items[name]=paper.known_folder(fid)
+        except (OSError,ValueError):pass
+    return items
+
+def cache_roots():
+    local=Path(os.environ['LOCALAPPDATA'])
+    roam=Path(os.environ['APPDATA'])
+    result={'临时文件':(local/'Temp',30,'tmp'),'崩溃转储':(local/'CrashDumps',30,'dump'),
+            'pip下载缓存':(local/'pip/Cache/http-v2',60,'pip')}
+    for app,base in [('Xmind',roam/'Xmind'),('Notion',roam/'Notion'),('豆包',roam/'Doubao'),
+                     ('豆包Local',local/'Doubao'),('Edge',local/'Microsoft/Edge/User Data/Default'),
+                     ('Chrome',local/'Google/Chrome/User Data/Default')]:
+        result[app+'网页缓存']=(base/'Cache/Cache_Data',30,'web')
+        result[app+'代码缓存']=(base/'Code Cache/js',30,'web')
+    return result
+
+def eligible(p,kind):
+    if kind=='tmp':return p.suffix.lower()=='.tmp' and not p.name.startswith('~')
+    if kind=='dump':return p.suffix.lower()=='.dmp'
+    if kind=='pip':return bool(re.fullmatch('[0-9a-f]{56}(?:[.]body)?',p.name))
+    return kind=='web' and bool(re.fullmatch('[0-9a-fA-F]{16}_[01s]',p.name))
+
+def walk_disk(root,deadline,state,depth=32):
+    stack=[root]
+    while stack:
+        folder=stack.pop()
+        try:
+            physical(folder)
+            with os.scandir(folder) as entries:
+                for e in entries:
+                    if time.monotonic()>=deadline:
+                        state['partial']=True
+                        return
+                    try:
+                        st=os.stat(e.path,follow_symlinks=False)
+                        if stat.S_ISLNK(st.st_mode) or getattr(st,'st_file_attributes',0)&0x401404:
+                            state['skipped']+=1;continue
+                        if stat.S_ISDIR(st.st_mode):
+                            if len(folder.parts)-len(root.parts)<depth:stack.append(Path(e.path))
+                            elif depth:state['skipped']+=1
+                        elif stat.S_ISREG(st.st_mode) and st.st_nlink==1:
+                            yield Path(e.path),st
+                        else:state['skipped']+=1
+                    except OSError:state['skipped']+=1
+        except (OSError,RuntimeError,ValueError):state['skipped']+=1
+
+def deep_usage(area,sub=''):
+    import paper,collections,heapq
+    roots=disk_roots()
+    require(area in roots,'未知范围')
+    base=roots[area]
+    require(on_volume(base,'C'),'目录不在 C 盘或不可用')
+    parts=sub.split('/') if sub else []
+    require(len(parts)<=6,'最多六层')
+    for part in parts:paper.component(part)
+    root=physical(base.joinpath(*parts))
+    require(root.is_dir() and not root.is_relative_to(paper.home),'仅统计普通目录')
+    sums=collections.Counter();installers=[]
+    state=dict(partial=False,skipped=0)
+    for p,st in walk_disk(root,time.monotonic()+15,state):
+        rel=p.relative_to(root)
+        sums[rel.parts[0] if len(rel.parts)>1 else '（本层文件）']+=st.st_size
+        if area in ('下载','桌面') and st.st_size>=50*MiB and p.suffix.lower() in ('.exe','.msi','.msix','.msixbundle','.iso','.appx','.appxbundle'):
+            heapq.heappush(installers,(st.st_size,p.relative_to(base).as_posix()))
+            if len(installers)>50:heapq.heappop(installers)
+    return dict(area=area,sub=sub,bytes_seen=sum(sums.values()),folders=sums.most_common(60),
+                possible_installers=sorted(installers,reverse=True),**state,
+                note='限时统计，单位字节。子目录可能重叠。仅列安装包候选，不运行或删除。')
+
+def old_cache(group,seconds=8):
+    import paper,heapq,pl3_actions as ops
+    rules=cache_roots()
+    require(group in rules,'未知清理类别')
+    root,days,kind=rules[group]
+    require(on_volume(root,'C') and root.is_relative_to(Path.home()) and not paper.home.is_relative_to(root),'只处理 C 盘用户配置目录')
+    physical(root)
+    require(root.is_dir(),'路径异常')
+    state=dict(partial=False,skipped=0)
+    cutoff=time.time()-days*86400
+    rows=[];total=0;count=0
+    for p,st in walk_disk(root,time.monotonic()+seconds,state,6 if kind=='pip' else 0):
+        if not eligible(p,kind) or st.st_size<=0 or st.st_mtime>=cutoff or getattr(st,'st_file_attributes',0)&0x4003:continue
+        try:
+            paper.component(p.name);ops.visible(str(p))
+            if kind=='pip' and not all(re.fullmatch('[0-9a-f]',part) for part in p.relative_to(root).parts[:-1]):continue
+        except ValueError:continue
+        total+=st.st_size;count+=1
+        heapq.heappush(rows,(st.st_size,str(p),st.st_dev,st.st_ino,st.st_mtime_ns,st.st_ctime_ns))
+        if len(rows)>500:heapq.heappop(rows)
+    return dict(group=group,days=days,eligible_bytes=total,eligible_count=count,**state),sorted(rows,reverse=True)
+
+def disk_overview():
+    stats=[];skipped=[]
+    for group in cache_roots():
+        try:
+            info,rows=old_cache(group,0.8)
+            stats.append(info)
+        except (ValueError,OSError,RuntimeError):skipped.append(group)
+    return dict(drives=drives(),cache=stats,unavailable=skipped,
+                locations={k:p.drive for k,p in disk_roots().items()},note='仅列过期候选，不含个人文档和安装包。未执行清理。')
+
+def migration_source(name):
+    import paper,pl3_actions as ops
+    ops.visible(name)
+    require(name.startswith('桌面/') or '/' not in name,'只迁移已授权的桌面和工作区文件')
+    p=paper.checked(name)
+    require(on_volume(p,'C') and p==destination(name) and not p.is_relative_to(paper.home),'仅迁移 C 盘已授权资料')
+    require(p.suffix.lower() in paper.readable and not getattr(p.stat(),'st_file_attributes',0)&0x4001,'跳过只读或加密文件')
+    physical(p)
+    return p
+
+def archive_path(name,create=False):
+    root=Path('E:/')
+    require('E' in drives(),'E 盘不是可用的本机固定磁盘')
+    target=root/'PaperLink-Archive'/('桌面' if '/' in name else '工作区')/Path(name).name
+    for d in [target.parent.parent,target.parent]:
+        if os.path.lexists(d):require(physical(d).is_dir(),'目标目录异常')
+        elif create:d.mkdir()
+    require(not os.path.lexists(target),'归档目标同名，停止迁移')
+    return target
+
+def disk_plan(action,target):
+    import json,pl3_actions as ops
+    if action=='清理':
+        info,rows=old_cache(target)
+        require(not info['partial'],'目录未扫描完整，本次不执行')
+        require(rows,'无符合条件的文件')
+        desc=f"永久清理 {target}，不经过回收站。仅本批 {len(rows)} 个超过 {info['days']} 天的文件。请先关闭相关软件。"
+        details='\n'.join(f'{r[1]}  {r[0]:,} B' for r in rows)
+        def commit():
+            import paper
+            done=amount=miss=0
+            for size,path,dev,ino,mtime,ctime in rows:
+                p=Path(path)
+                try:
+                    physical(p);paper.ordinary(p)
+                    st=p.lstat()
+                    if (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)!=(dev,ino,size,mtime,ctime) or getattr(st,'st_file_attributes',0)&0x4001:
+                        miss+=1;continue
+                    p.unlink()
+                    done+=1;amount+=size
+                except (ValueError,OSError,RuntimeError):miss+=1
+            return dict(removed=done,logical_bytes=amount,skipped=miss)
+    elif action=='迁移到E盘':
+        p=migration_source(target)
+        dest=archive_path(target)
+        before=disk_stamp(p)
+        require(before[2]>0 and shutil.disk_usage(dest.anchor).free>before[2]+64*MiB,'空文件或 E 盘空间不足')
+        rows=[(before[2],str(p),before,str(dest))]
+        desc='归档到 E 盘。复制并核对 SHA-256 后永久移除 C 盘原文件，不经过回收站。原路径和快捷方式将失效。'
+        details=f'{p}\n→ {dest}\nSHA-256 {before[-1]}'
+        def commit():
+            require(migration_source(target)==p and disk_stamp(p)==before and archive_path(target,True)==dest,'原件、目标或授权变化')
+            copy_exclusive(p,dest)
+            try:
+                physical(dest)
+                require(dest.stat().st_nlink==1 and dest.stat().st_size==before[2] and filehash(dest)==before[-1],'副本核对失败')
+                require(migration_source(target)==p and disk_stamp(p)==before,'原件已变化')
+                require(physical(dest).is_file() and filehash(dest)==before[-1],'副本已变化')
+                p.unlink()
+            except Exception as exc:raise ValueError('未确认移除成功，请检查两处文件，不要重复执行') from exc
+            return dict(destination=str(dest),logical_bytes=before[2],sha256=before[-1])
+    else:raise ValueError('不支持的操作')
+    size=sum(r[0] for r in rows)
+    key=hashlib.sha256(json.dumps([action,target,rows]).encode()).hexdigest()
+    msg=f'{desc}\n预计减少约 {size/MiB:.2f} MiB（逻辑大小），以复查为准。\n{details}'
+    return dict(action=action,target=target,preview_id=key,count=len(rows),estimated_bytes=size,
+                sample=[(Path(r[1]).name,r[0]) for r in rows[:12]],notice=desc),msg,commit
+
+def copy_exclusive(p,dest):
+    import win32file
+    win32file.CopyFile(str(p),str(dest),True)
+
+def disk_stamp(p):
+    import paper
+    paper.ordinary(p)
+    st=p.stat()
+    require(st.st_size<=MAX_FILE,'单份不超过8 GiB')
+    return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,filehash(p))
+
+def duplicate_data():
+    import paper
+    groups={};seen=set();found={}
+    end=time.monotonic()+16;budget=8*1024*MiB;skipped=0;partial=False
+    for alias,r,deep in paper.roots():
+        if not on_volume(r,'C'):continue
+        try:
+            paper.validroot(r)
+            for n in paper.collect(r,deep):
+                if time.monotonic()>=end or len(seen)>=30000:
+                    partial=True;break
+                name=(alias+'/' if alias else '')+n
+                try:
+                    s=paper.checked(name).stat()
+                    key=(s.st_dev,s.st_ino)
+                    if key in seen or s.st_size<MiB:continue
+                    seen.add(key);groups.setdefault(s.st_size,[]).append(name)
+                except (OSError,ValueError):skipped+=1
+        except (OSError,ValueError):skipped+=1
+    for size,names in sorted(groups.items(),reverse=True):
+        if len(names)<2:continue
+        for name in names:
+            if size>budget or time.monotonic()>=end:partial=True;continue
+            try:
+                p=paper.checked(name);st=p.stat()
+                require(st.st_size==size,'文件变化')
+                budget-=size;h=filehash(p)
+                require(paper.checked(name).stat().st_mtime_ns==st.st_mtime_ns,'文件变化')
+                found.setdefault((size,h),[]).append(name)
+            except (ValueError,OSError):skipped+=1
+    rows=[dict(bytes=k[0],names=v[:15],count=len(v)) for k,v in found.items() if len(v)>1]
+    return dict(groups=rows[:40],group_count=len(rows),partial=partial,skipped=skipped,
+                note='仅 C 盘授权目录、单份至少 1 MiB。按 SHA-256 分组，不自动删除。')
+
+# User-local application folders only. No arbitrary input paths or command lines.
+FAMILIES={
+ '豆包':('doubao','marscode'),
+ '酷狗':('kugou','kgservice','kgmusic'),
+ '网易云音乐':('cloudmusic','cloudhelper','netease','orpheus'),
+ '微信':('wechat','weixin','wechatapp','weixinapp'),
+ 'QQ':('qq','tencentqq','qqnt','qqprotect'),
+ '腾讯会议':('wemeet','tencentmeeting'),
+}
+def app_paths():
+    local=Path(os.environ['LOCALAPPDATA'])
+    roam=Path(os.environ['APPDATA'])
+    result={}
+    for family,leaf,exe in [('豆包','Doubao','Doubao.exe'),('酷狗','KuGou','KuGou.exe'),
+        ('酷狗','KuGou/KuGou','KuGou.exe'),('网易云音乐','NetEase/CloudMusic','cloudmusic.exe'),
+        ('网易云音乐','CloudMusic','cloudmusic.exe'),('微信','Tencent/WeChat','WeChat.exe'),
+        ('微信','Tencent/Weixin','Weixin.exe'),('QQ','Tencent/QQ','QQ.exe'),
+        ('QQ','QQ','QQ.exe'),('腾讯会议','Tencent/WeMeet','wemeetapp.exe'),
+        ('腾讯会议','TencentMeeting','wemeetapp.exe')]:
+        for prefix in ('Programs/',''):
+            result[family+'·Local/'+prefix+leaf]=(family,local/prefix/leaf,exe)
+    for family,area,leaf in [('豆包','Local','Doubao'),('豆包','Roaming','Doubao'),
+       ('网易云音乐','Local','NetEase/CloudMusic'),('网易云音乐','Roaming','NetEase/CloudMusic'),
+       ('酷狗','Roaming','KuGou8'),('酷狗','Local','KuGou8'),('腾讯会议','Roaming','Tencent/WeMeet'),
+       ('微信','Roaming','Tencent/WeChat/Cache'),('微信','Roaming','Tencent/Weixin/Cache'),
+       ('QQ','Roaming','Tencent/QQ/Cache'),('QQ','Roaming','Tencent/QQTemp'),
+       ('QQ','Roaming','Tencent/QQ/Code Cache'),('QQ','Roaming','Tencent/QQ/CacheStorage'),
+       ('QQ','Local','Tencent/QQ/Cache'),('腾讯会议','Local','Tencent/WeMeet/Cache'),
+       ('微信','Local','Tencent/WeChat/Cache'),('微信','Local','Tencent/Weixin/Cache'),
+       ('酷狗','Local','KuGou/Cache'),('网易云音乐','Local','NetEase/CloudMusicWeb')]:
+        result[family+'·'+area+'/'+leaf]=(family,(local if area=='Local' else roam)/leaf,'')
+    return result
+
+def app_candidates():
+    import pl3_actions as ops,json
+    apps=[];missing=[]
+    try:records=json.loads(ops.powershell('四类应用'))
+    except (ValueError,OSError):records=None
+    deadline=time.monotonic()+15
+    for key,(family,p,exe) in app_paths().items():
+        try:
+            if not on_volume(p,'C') or not os.path.lexists(p):continue
+            if is_junction(p):
+                apps.append(dict(target=key,state='已联接，需核对迁移记录'));continue
+            physical(p)
+            if not p.is_dir() or (exe and not (p/exe).is_file()):continue
+            size,_,_,skip,partial=scan(p,min(deadline,time.monotonic()+1.5))
+            apps.append(dict(target=key,bytes_seen=size,partial=partial,skipped=skip,
+                         type='程序或混合目录' if exe or any(p.glob('*.exe')) else '应用数据'))
+        except (ValueError,RuntimeError,OSError):missing.append(key)
+    return dict(installed=records,candidates=apps,skipped=missing,drives=drives(),
+        note='注册表为估计，仅固定候选可预览；程序、数据可能混合。先退出软件。跳过系统安装、共享根和聊天记录根目录。')
+
+def require_closed(family):
+    import pl3_actions as ops,json
+    running=json.loads(ops.powershell('运行软件'))
+    require(isinstance(running,list) and running and not any(str(proc).lower().startswith(FAMILIES[family]) for proc in running),'请先彻底退出'+family+'及相关后台，不自动结束进程')
+
+def tree_inventory(root,hashes=False):
+    import paper
+    physical(root)
+    require(root.is_dir(),'目录缺失')
+    entries=[];todo=[root];total=0
+    while todo:
+        folder=todo.pop()
+        physical(folder)
+        with os.scandir(folder) as contents:
+            for item in contents:
+                p=Path(item.path)
+                paper.component(p.name)
+                st=p.lstat()
+                require(not stat.S_ISLNK(st.st_mode) and not getattr(st,'st_file_attributes',0)&0x405404,'跳过含链接、系统项、加密或占位文件的目录')
+                rel=p.relative_to(root).as_posix()
+                require(len(str(p))<=235 and len(entries)<100000,'路径过长或文件过多')
+                if stat.S_ISDIR(st.st_mode):
+                    todo.append(p);entries.append((rel,-1,0,''));continue
+                require(st.st_nlink==1 and stat.S_ISREG(st.st_mode),'含硬链接或非常规文件')
+                total+=st.st_size
+                require(total<=32*1024*MiB,'单目录超过32 GiB，请分开处理')
+                entries.append((rel,st.st_size,st.st_mtime_ns,filehash(p) if hashes else ''))
+    return sorted(entries),total
+
+def tree_id(entries):
+    import json
+    return hashlib.sha256(json.dumps(entries,separators=(',',':')).encode()).hexdigest()
+
+def can_release(rows,dest):
+    # Missing data is not evidence of a successful migration.
+    current,total=tree_inventory(dest)
+    require(total>0,'E 盘目标为空')
+    present={n:size for n,size,_,_ in current}
+    for name,size,_,_ in rows:
+        if size<=0:continue
+        parts={x.lower() for x in Path(name).parts[:-1]}
+        if parts & {'cache','cache_data','code cache','gpucache','logs','crashpad'}:continue
+        require(present.get(name,0)>0,'E 盘有非缓存文件缺失或为空，保留原备份')
+
+def create_private(d):
+    # A new protected directory. No inherited write access for other local users.
+    import win32api,win32security as sec,win32file,pywintypes
+    token=sec.OpenProcessToken(win32api.GetCurrentProcess(),8)
+    sid=sec.GetTokenInformation(token,sec.TokenUser)[0]
+    sddl='D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;'+sec.ConvertSidToStringSid(sid)+')'
+    sa=pywintypes.SECURITY_ATTRIBUTES()
+    sa.SECURITY_DESCRIPTOR=sec.ConvertStringSecurityDescriptorToSecurityDescriptor(sddl,1)
+    win32file.CreateDirectory(str(d),sa)
+
+def junction(data,link):
+    import _winapi
+    _winapi.CreateJunction(str(data),str(link))
+
+def is_junction(p):
+    return os.path.lexists(p) and getattr(p.lstat(),'st_reparse_tag',0)==0xA0000003
+
+def valid_link(link,data):
+    return is_junction(link) and os.path.samefile(link,physical(data))
+
+def switch_tree(src,data,backup):
+    require(not os.path.lexists(backup),'备份位置已存在')
+    src.rename(backup)
+    try:
+        junction(data,src)
+        require(valid_link(src,data),'目录联接校验失败')
+    except Exception:
+        if is_junction(src) and valid_link(src,data):src.rmdir()
+        if not os.path.lexists(src):backup.rename(src)
+        raise
+
+def tree_copy(src,dest,rows):
+    create_private(dest)
+    for rel,size,_,_ in rows:
+        out=dest/rel
+        physical(out.parent)
+        if size<0:out.mkdir()
+        else:copy_exclusive(physical(src/rel),out)
+
+def app_locations(key):
+    import paper,win32api
+    require(key in app_paths(),'非固定迁移候选')
+    family,src,exe=app_paths()[key]
+    require(on_volume(src,'C') and src.is_relative_to(Path.home()) and not paper.home.is_relative_to(src)
+            and not src.is_relative_to(paper.home),'仅支持用户目录内的 C 盘软件')
+    require('E' in drives() and all(win32api.GetVolumeInformation(str(Path(x)))[4].upper()=='NTFS' for x in ('C:/','E:/')),'需本机 C、E 固定 NTFS 卷')
+    physical(src.parent)
+    keyid=hashlib.sha256(str(src).casefold().encode()).hexdigest()[:16]
+    dest=Path('E:/')/('PaperLink-'+src.name+'-'+keyid)
+    backup=src.with_name(src.name+'.PaperLink-'+keyid)
+    receipt=paper.home/('move-'+keyid+'.json')
+    return family,src,exe,dest,backup,receipt
+
+def application_plan(action,key):
+    import json,paper,pl3_actions as ops
+    family,src,exe,dest,backup,receipt=app_locations(key)
+    require_closed(family)
+    moving=action=='迁移软件目录'
+    if moving:
+        physical(src)
+        if exe:paper.ordinary(src/exe)
+        require(not any(os.path.lexists(x) for x in (backup,dest,receipt)),'目标、备份或迁移记录已存在，请先核对')
+        base=src
+    else:
+        require(action in ('释放迁移备份','撤回软件迁移'),'操作无效')
+        paper.ordinary(receipt)
+        record=json.loads(receipt.read_text(encoding='utf8'))
+        require(valid_link(src,dest) and record['paths']==list(map(str,[src,dest,backup])) and
+                record['dest_id']==dest.stat().st_ino,'联接或目标与记录不符')
+        base=backup
+    rows,total=tree_inventory(base)
+    require(total>0,'无数据')
+    header=tree_id(rows)
+    if moving:require(shutil.disk_usage(dest.anchor).free>total+512*MiB,'E 盘空间不足')
+    else:
+        require(header==record['stamp'],'原备份发生变化，停止')
+        if action=='释放迁移备份':can_release(rows,dest)
+    desc={'迁移软件目录':'复制、逐文件校验并建立联接。C 盘保留备份，暂不释放。请测试软件后再单独确认释放。更新或卸载可能受影响。',
+          '释放迁移备份':'请先验证软件、登录和个人资料正常。永久删除此 C 盘备份，不经过回收站，之后不能一键撤回。',
+          '撤回软件迁移':'恢复 C 盘迁移前的版本，保留 E 盘副本。迁移后的新内容仍在 E 盘，不自动合并。'}[action]
+    token=tree_id([action,key,str(src),str(dest),header])
+    preview=dict(action=action,target=key,preview_id=token,source=str(src),destination=str(dest),backup=str(backup),
+                 count=len(rows),bytes=total,estimated_bytes=total if action=='释放迁移备份' else 0,notice=desc)
+    message=f'{action} · {key}\n{desc}\n原路径 {src}\n目标 {dest}\n备份 {backup}\n共 {len(rows)} 项，{total/MiB:.1f} MiB。操作完成前不要打开软件。'
+    def commit():
+        require_closed(family)
+        require(app_locations(key)==(family,src,exe,dest,backup,receipt),'路径变化')
+        require(tree_inventory(base)[0]==rows,'目录变化，请重新预览')
+        if moving:
+            tree_copy(src,dest,rows)
+            checked,_=tree_inventory(src,True)
+            require(tree_inventory(dest,True)[0]==checked and tree_inventory(src)[0]==rows,'副本校验失败，保留原目录')
+            require_closed(family)
+            rec=dict(paths=list(map(str,[src,dest,backup])),stamp=header,digest=tree_id(checked),dest_id=dest.stat().st_ino)
+            with receipt.open('x',encoding='utf8') as f:
+                json.dump(rec,f);f.flush();os.fsync(f.fileno())
+            try:switch_tree(src,dest,backup)
+            except Exception as exc:
+                raise ValueError(f'切换失败，请检查原位置 {src}、备份 {backup} 和 E 盘副本 {dest}，勿重复操作') from exc
+            return dict(state='已联接，待用户验证。保留原备份',destination=str(dest),backup=str(backup))
+        require(valid_link(src,dest) and record['dest_id']==dest.stat().st_ino and tree_id(tree_inventory(backup,True)[0])==record['digest'],'备份或目标已变化')
+        if action=='撤回软件迁移':
+            src.rmdir()
+            try:backup.rename(src)
+            except Exception:
+                if not os.path.lexists(src):junction(dest,src)
+                raise
+            receipt.unlink()
+            return dict(state='已恢复原目录，保留 E 盘副本',destination=str(dest))
+        can_release(rows,dest)
+        require_closed(family)
+        for rel,size,mtime,_ in reversed(rows):
+            p=physical(backup/rel)
+            if size<0:p.rmdir()
+            else:
+                st=p.lstat()
+                require(st.st_nlink==1 and (st.st_size,st.st_mtime_ns)==(size,mtime),'备份变化，停止')
+                p.unlink()
+        backup.rmdir();receipt.unlink()
+        return dict(state='已移除原备份',logical_bytes=total)
+    return preview,message,commit
+
+async def disk_operation(action,target,mode,preview_id):
+    import approval as a,asyncio
+    require(mode in ('预览','执行') and (mode=='预览' or preview_id),'请先预览')
+    plan=disk_plan if action in ('清理','迁移到E盘') else application_plan
+    preview,msg,commit=await asyncio.to_thread(plan,action,target)
+    if mode=='预览':return preview
+    require(preview_id==preview['preview_id'],'预览已变化，停止执行')
+    require(not a.busy,'已有确认进行中')
+    a.busy=True
+    try:
+        log,deadline=a.start(action,target,'电脑弹窗')
+        try:ok=await asyncio.wait_for(a.popup(msg),a.TTL)
+        except Exception:
+            log('确认失败，未执行');raise
+        if not ok or time.monotonic()>=deadline:
+            log('未批准');return dict(status='未执行，勿自动重试')
+        log('仅批准本次')
+        before=drives()
+        try:result=await asyncio.to_thread(commit)
+        except Exception:
+            log('未全部完成，需核查两盘及备份');raise
+        after=drives()
+        delta={k:after[k]['free_bytes']-before[k]['free_bytes'] for k in ('C','E') if k in before and k in after}
+        result.update(before=before,after=after,free_bytes_change=delta)
+        try:log('完成 '+str(delta))
+        except OSError:result['warning']='结果记录失败，请勿重复执行'
+        return result
+    finally:a.busy=False
