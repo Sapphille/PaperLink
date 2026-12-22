@@ -191,7 +191,7 @@ from tkinter import ttk
 import json
 msg,path=json.load(sys.stdin.buffer)
 w=tk.Tk()
-w.title('PaperLink 7.2  ·  单次确认')
+w.title('PaperLink 7.2.1  ·  单次确认')
 w.attributes('-topmost',True)
 frame=ttk.Frame(w,padding=20);frame.pack(fill='both',expand=True)
 pic=avatar(w,path,48)
@@ -352,6 +352,58 @@ def prepare_open(kind,target):
         return '已提交打开请求。'
     return ops.visible(str(before[0]))+('\n请仅打开可信文档。' if kind=='文档' else ''),run
 
+def xmind_locations():
+    """Read Windows associations and installation metadata, never execute registry strings."""
+    import ctypes,winreg,re
+    buf=ctypes.create_unicode_buffer(32768)
+    size=ctypes.c_ulong(len(buf))
+    if ctypes.windll.shlwapi.AssocQueryStringW(0,2,'.xmind',None,buf,ctypes.byref(size))==0:
+        yield buf.value
+    def value(key,name):
+        try:
+            v=winreg.QueryValueEx(key,name)[0]
+            return os.path.expandvars(v.strip()) if isinstance(v,str) else ''
+        except OSError:return ''
+    prefix=r'Software\Microsoft\Windows\CurrentVersion'
+    for hive in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY,winreg.KEY_WOW64_32KEY):
+            access=winreg.KEY_READ|view
+            try:
+                with winreg.OpenKey(hive,prefix+r'\App Paths\Xmind.exe',0,access) as key:
+                    yield value(key,'').strip('"')
+            except OSError:pass
+            try:
+                with winreg.OpenKey(hive,prefix+r'\Uninstall',0,access) as group:
+                    for i in range(winreg.QueryInfoKey(group)[0]):
+                        try:
+                            with winreg.OpenKey(group,winreg.EnumKey(group,i),0,access) as key:
+                                if not re.match(r'(?i)^xmind\b',value(key,'DisplayName')):continue
+                                place=value(key,'InstallLocation').strip('"')
+                                if place:yield str(Path(place)/'Xmind.exe')
+                                yield re.sub(r',\s*-?\d+$','',value(key,'DisplayIcon')).strip('"')
+                                match=re.match(r'(?i)^"?([a-z]:\\[^"]+?\.exe)(?:"|$)',value(key,'UninstallString'))
+                                if match:yield str(Path(match[1]).with_name('Xmind.exe'))
+                        except OSError:pass
+            except OSError:pass
+    for var in ('LOCALAPPDATA','ProgramFiles','ProgramFiles(x86)'):
+        if os.environ.get(var):
+            for folder in ('Programs/Xmind','Xmind','Programs/Xmind ZEN','Xmind ZEN'):
+                yield str(Path(os.environ[var])/folder/'Xmind.exe')
+
+def xmind_choices(paths):
+    seen=set()
+    for raw in paths:
+        p=Path(raw)
+        if not p.is_absolute() or p.name.lower()!='xmind.exe' or str(p).startswith('\\') or p in seen:continue
+        seen.add(p)
+        try:key=appkey(p)
+        except (OSError,ValueError):continue
+        yield p,key
+
+def register_xmind(db,path,key):
+    ops.require(path.name.lower()=='xmind.exe' and appkey(path)==key,'程序已变化，请重新查找')
+    db['Xmind']=dict(path=str(path),sha=key,modes=db.get('Xmind',{}).get('modes',[]))
+
 def shortcuts(page):
     import tkinter as tk
     from tkinter import ttk,filedialog,messagebox
@@ -382,6 +434,30 @@ def shortcuts(page):
         if box.curselection():
             db=registrations();del db[list(db)[box.curselection()[0]]];save(db)
     line=ttk.Frame(page);line.pack(anchor='w')
+    def discover(auto=False):
+        if auto and 'Xmind' in registrations():return
+        found=False
+        for path,key in xmind_choices(xmind_locations()):
+            found=True
+            reply=messagebox.askyesnocancel('登记 XMind 到快捷启动',
+                '找到 XMind 候选程序，请确认是你信任的安装位置。\n\n'+ops.visible(str(path))+
+                '\n\n是：登记此程序，不启动。\n否：查看下一项。\n取消：停止查找。',default='cancel')
+            if reply is None:return
+            if not reply:continue
+            db=registrations()
+            register_xmind(db,path,key)
+            save(db)
+            messagebox.showinfo('登记完成','Xmind 已添加到快捷启动。')
+            return
+        if not auto or found:
+            messagebox.showinfo('未登记','没有其他可用的 XMind 程序。可以用“添加或重新登记软件”手动选择。')
+    def first_check():
+        marker=paper.home/'xmind-lookup-721.done'
+        try:marker.touch(exist_ok=False)
+        except FileExistsError:return
+        discover(True)
+    page.after(1500,first_check)
+    ttk.Button(line,text='自动查找 XMind',command=discover).pack(side='left')
     ttk.Button(line,text='添加或重新登记软件',command=add).pack(side='left')
     ttk.Button(line,text='取消选中授权',command=remove).pack(side='left',padx=8)
     ttk.Label(page,text='建模请登记 blender.exe。桌宠提醒无需登记，快捷启动请选择 pet.exe。程序升级后如校验变化，请重新登记。',wraplength=490).pack(anchor='w',pady=10)

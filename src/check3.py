@@ -3,6 +3,21 @@ from unittest.mock import patch,Mock
 from pathlib import Path
 import paper,pl3_actions as ops
 class Checks(unittest.TestCase):
+    def test_xmind_registration(self):
+        import approval as a
+        path=self.w/'Xmind.exe'
+        path.write_bytes(b'fixture')
+        before={'Blender':dict(path='existing',modes=['学习']),'Xmind':dict(modes=['家教'])}
+        choices=list(a.xmind_choices(['Xmind.exe',self.w/'other.exe',self.d/'Xmind.exe',path,path]))
+        self.assertEqual(len(choices),1)
+        p,key=choices[0]
+        a.register_xmind(before,p,key)
+        self.assertEqual(before['Xmind'],dict(path=str(path),sha=key,modes=['家教']))
+        self.assertEqual(before['Blender']['path'],'existing')
+        path.write_bytes(b'changed')
+        self.assertRaises(ValueError,a.register_xmind,before,p,key)
+        self.assertNotIn('Xmind',a.registrations())
+
     def test_quiet_original(self):
         import approval as a,asyncio
         from unittest.mock import AsyncMock

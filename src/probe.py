@@ -29,8 +29,8 @@ async def test():
                 out=await s.call_tool(tool,kwargs)
                 assert bool(out.isError)==error,(tool,str(out.content)[:240])
                 if not error and tool!='save_new_draft': return json.loads(out.content[0].text)
-            assert (await call('file_check'))['version']=='7.2'
-            assert (await call('confirmation_status'))['version']=='7.2'
+            assert (await call('file_check'))['version']=='7.2.1'
+            assert (await call('confirmation_status'))['version']=='7.2.1'
             assert (await call('find_documents',keyword='a.txt'))['total']==1
             import base64,hashlib
             blob=('排版不变'*6000).encode()
